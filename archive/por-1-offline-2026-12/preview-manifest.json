@@ -1,0 +1,17 @@
+{
+  "status": "local_unpublished_preview",
+  "baseline_commit": "0fa96ca5efe5fdb0c96f734b6b9a115e07808aff",
+  "patch_sha256": "7b82c6e6c8c8a3615b998d1ab850fb9f5a904d77e5edb060d6cd9bdbe1f57f7b",
+  "patch_checked_against_baseline": true,
+  "target_files": {
+    "strategies/market_data.py": "d604b48a75ad676f5cb3f9788d3aa8a290f8647d46004d19fc4ff43027b63d93",
+    "strategies/paper_observation.py": "0b91e5246ca697efc8abe0cc5459aebbe901b9b41cb4bb43ec004b27424abd23",
+    "strategies/paper_scheduler.py": "0871e2f86f54b14ac1c11d2ea05100f8f16a546238b42077117994e05b8e0203",
+    "strategies/paper_trader.py": "4a3210ffe2bd4781277beae0a7faf7072d52a25b478dd966172a59566dd85ed1",
+    "tests/test_paper_m2a.py": "8a89cfac208f3f09b357c1ac4f9a45ecb9f946f75d433d635a868a13a2e4a731",
+    "tests/test_paper_observation.py": "54c8161ffe1c5a45ebabbd23c1e1a69b4245731f953d8027ab933069d902dc1e",
+    "tests/test_paper_runtime.py": "59a84e1a3379d3e2c3f40cea92fbe4f60312475f7e0a1f07f57116eff47db4c3"
+  },
+  "local_path_or_common_secret_pattern_match_in_patch": false,
+  "manual_publication_review_required": true
+}

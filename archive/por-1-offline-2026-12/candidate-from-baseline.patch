@@ -1,0 +1,1206 @@
+--- a/strategies/market_data.py
++++ b/strategies/market_data.py
+@@ -7,6 +7,31 @@
+ from datetime import datetime, timezone
+ 
+ SOURCE = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440"
++
++
++KRAKEN_SPOT_IDENTITY = {
++    "source": SOURCE, "pair": "XBTUSD", "provider_pair": "XXBTZUSD",
++    "base_asset": "BTC", "quote_asset": "USD", "market_type": "spot",
++    "interval_minutes": 1440,
++}
++
++
++class MarketIdentityError(ValueError):
++    def __init__(self, reason, body):
++        super().__init__(reason)
++        self.body = body
++
++
++def verify_snapshot_identity(metadata):
++    if any(metadata.get(key) != value for key, value in KRAKEN_SPOT_IDENTITY.items()):
++        raise ValueError("Unverified Kraken BTC/USD spot daily identity")
++
++
++def unique_json_object(items):
++    value = dict(items)
++    if len(value) != len(items):
++        raise ValueError("Duplicate JSON field")
++    return value
+ 
+ 
+ @dataclass(frozen=True)
+@@ -58,7 +83,7 @@
+     canonical = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+     return {
+         "metadata": {
+-            "source": source, "pair": "XBTUSD", "interval_minutes": 1440,
++            **KRAKEN_SPOT_IDENTITY, "source": source,
+             "fetched_at": now.isoformat(), "latest_closed_date": candles[-2].date,
+             "unconfirmed_date": candles[-1].date, "rows": len(rows),
+             "sha256": hashlib.sha256(canonical).hexdigest(),
+@@ -68,14 +93,35 @@
+     }
+ 
+ 
+-def fetch_snapshot(now=None):
++def fetch_snapshot(now=None, *, request_stage=None, clock=None):
+     request = urllib.request.Request(SOURCE, headers={"User-Agent": "quant-lab paper observer/2"})
+-    with urllib.request.urlopen(request, timeout=30) as response:
+-        payload = json.loads(response.read())
++    if request_stage:
++        request_stage("request_started")
++    try:
++        with urllib.request.urlopen(request, timeout=30) as response:
++            body = response.read()
++            response_url = getattr(response, "geturl", lambda: None)()
++    except Exception:
++        if request_stage:
++            request_stage("request_finished", transport="failed")
++        raise
++    if request_stage:
++        request_stage("request_finished", transport="response_read")
++    if response_url != SOURCE:
++        raise MarketIdentityError("Unexpected Kraken spot OHLC response URL", body)
++    try:
++        payload = json.loads(body, object_pairs_hook=unique_json_object)
++    except (UnicodeError, ValueError) as error:
++        raise MarketIdentityError("Invalid or ambiguous Kraken response", body) from error
++    if not isinstance(payload, dict):
++        raise MarketIdentityError("Invalid Kraken response object", body)
+     if payload.get("error"):
+         raise RuntimeError(f"Kraken API error: {payload['error']}")
+     result = payload.get("result", {})
+-    pairs = [key for key in result if key != "last"]
+-    if len(pairs) != 1:
+-        raise ValueError("Expected exactly one Kraken OHLC pair")
+-    return snapshot_from_rows(result[pairs[0]], now or datetime.now(timezone.utc))
++    pair = KRAKEN_SPOT_IDENTITY["provider_pair"]
++    if not isinstance(result, dict) or set(result) - {"last"} != {pair}:
++        raise MarketIdentityError("Expected exactly one Kraken BTC/USD spot OHLC identity (XXBTZUSD)", body)
++    try:
++        return snapshot_from_rows(result[pair], now or (clock() if clock else datetime.now(timezone.utc)))
++    except ValueError as error:
++        raise MarketIdentityError(str(error), body) from error
+--- /dev/null
++++ b/strategies/paper_observation.py
+@@ -0,0 +1,315 @@
++"""Cross-process coordination and stage evidence for the native paper observer."""
++import contextlib
++import errno
++import hashlib
++import json
++import os
++from pathlib import Path
++import socket
++import ssl
++import sqlite3
++import time
++from collections import defaultdict
++from datetime import date, datetime, timedelta, timezone
++from urllib.error import HTTPError, URLError
++from uuid import uuid4
++
++
++class ObserverBusy(Exception):
++    """Another cooperating observer owns the OS lease."""
++
++
++@contextlib.contextmanager
++def lease(root, name, wait_seconds=0):
++    root = Path(root).resolve()
++    root.mkdir(parents=True, exist_ok=True)
++    with (root / name).open("a+b") as handle:
++        if os.name == "nt":
++            import msvcrt
++            def lock():
++                handle.seek(0)
++                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
++        elif os.name == "posix":
++            import fcntl
++            def lock():
++                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
++        else:
++            raise OSError("Observer lease is unsupported on this platform")
++        deadline = time.monotonic() + wait_seconds
++        while True:
++            try:
++                lock()
++                break
++            except OSError as error:
++                if (error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
++                        and getattr(error, "winerror", None) != 33):
++                    raise
++                if time.monotonic() >= deadline:
++                    raise ObserverBusy(name) from error
++                time.sleep(0.025)
++        # Closing the handle releases the lock even after process termination.
++        yield root
++
++
++def utc_now():
++    return datetime.now(timezone.utc)
++
++
++def observation_window(execution_date):
++    due = datetime.fromisoformat(execution_date).replace(tzinfo=timezone.utc, minute=10)
++    return due, due + timedelta(minutes=15)
++
++
++def observation_kind(execution_date, captured, confirmed):
++    due, cutoff = observation_window(execution_date)
++    if captured is None or confirmed is None or confirmed < captured:
++        return "evidence_missing"
++    if captured.date() > due.date():
++        return "historical_backfill"
++    if captured.date() < due.date():
++        return "evidence_missing"
++    if captured < due:
++        return "early_observation"
++    if confirmed <= cutoff:
++        return "on_time"
++    return "late_same_day" if confirmed.date() == due.date() else "late_commit"
++
++
++def expected_window_status(evidence):
++    """An empty scheduled slot remains visible to review, even after catch-up."""
++    labels = set(evidence)
++    if "on_time" in labels:
++        return "on_time"
++    if labels & {"late_same_day", "late_commit"}:
++        return "late"
++    if "historical_backfill" in labels:
++        return "historical_backfill"
++    if labels & {"evidence_missing", "interrupted", "manual_on_time", "source_unverified"}:
++        return "evidence_missing"
++    return "failed" if "failed" in labels else "missing"
++
++
++def error_kind(error):
++    if isinstance(error, HTTPError):
++        return "http"
++    reason = error.reason if isinstance(error, URLError) else error
++    if isinstance(reason, ssl.SSLError):
++        return "tls"
++    if isinstance(reason, socket.gaierror):
++        return "dns"
++    if isinstance(reason, TimeoutError) or getattr(reason, "winerror", None) == 10060:
++        return "timeout"
++    return "network_other" if isinstance(error, URLError) else "other"
++
++
++def save_receipt(path, payload):
++    temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
++    try:
++        with temp.open("x", encoding="utf-8") as stream:
++            json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
++            stream.write("\n")
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.replace(temp, path)
++    finally:
++        temp.unlink(missing_ok=True)
++
++
++class Attempt:
++    def __init__(self, root, clock, trigger, process_started_at, scheduled_date, process_code):
++        self.clock = clock
++        self.started = time.monotonic()
++        self.id = uuid4().hex
++        folder = root / "attempts"
++        folder.mkdir(exist_ok=True)
++        self.pending = folder / f"{self.id}.pending.json"
++        self.final = folder / f"{self.id}.json"
++        self.value = {
++            "schema_version": 1, "attempt_id": self.id, "pid": os.getpid(),
++            "process_started_at": process_started_at.isoformat(),
++            "process_start_basis": "Python application entry sample",
++            "trigger": trigger, "scheduler_instance_id": None,
++            "code_sha256_at_load": process_code, "scheduled_date": scheduled_date,
++            "due_at": observation_window(scheduled_date)[0].isoformat(),
++            "cutoff_at": observation_window(scheduled_date)[1].isoformat(),
++            "outcome": "pending", "stages": [],
++        }
++        self.mark("attempt_started")
++
++    def mark(self, stage, **details):
++        stamp = self.clock()
++        if stamp.tzinfo is None:
++            raise ValueError("Attempt clock must be timezone-aware")
++        self.value["stages"].append({
++            "phase": stage, "at_utc": stamp.astimezone(timezone.utc).isoformat(),
++            "elapsed_seconds": time.monotonic() - self.started, **details,
++        })
++        save_receipt(self.pending, self.value)
++        return stamp.astimezone(timezone.utc)
++
++    def finish(self, outcome, **details):
++        self.value.update(outcome=outcome, **details)
++        self.mark("attempt_finished")
++        os.replace(self.pending, self.final)
++
++
++def record_busy(root, clock, trigger, process_started_at, scheduled_date):
++    folder = root / "attempts"
++    folder.mkdir(exist_ok=True)
++    attempt_id = uuid4().hex
++    save_receipt(folder / f"{attempt_id}.json", {
++        "schema_version": 1, "attempt_id": attempt_id, "pid": os.getpid(),
++        "process_started_at": process_started_at.isoformat(), "trigger": trigger,
++        "scheduled_date": scheduled_date, "outcome": "busy", "at_utc": clock().isoformat(),
++    })
++
++
++def reconcile(root, committed):
++    # The caller holds the writer lease. A pending receipt cannot still be active.
++    for pending in sorted((root / "attempts").glob("*.pending.json")):
++        receipt = json.loads(pending.read_bytes())
++        if pending.name != f"{receipt['attempt_id']}.pending.json":
++            raise ValueError("Pending attempt identity mismatch")
++        if receipt["outcome"] == "pending":
++            durable = committed.get(receipt["attempt_id"])
++            receipt.update(
++                outcome="interrupted_after_commit" if durable else "interrupted",
++                observation_kind="evidence_missing",
++                durable_run=durable,
++                reconciled_at_utc=utc_now().isoformat(),
++            )
++            save_receipt(pending, receipt)
++        os.replace(pending, pending.with_name(f"{receipt['attempt_id']}.json"))
++
++
++
++def review_windows(root, start, days, checked_at, *, scheduler_authority=None, receipt_seals=None):
++    """Build an offline, read-only review. Every calendar slot is in scope."""
++    if scheduler_authority is not None:
++        from strategies.paper_scheduler import SchedulerAuthority
++
++        if type(scheduler_authority) is not SchedulerAuthority:
++            raise TypeError("Expected a provisioned SchedulerAuthority")
++    root = Path(root).resolve()
++    db_path = root / "paper.sqlite3"
++    committed = {}
++    authorized = {}
++    receipt_seals = receipt_seals or {}
++    if db_path.is_file():
++        with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
++            db.row_factory = sqlite3.Row
++            table = db.execute("SELECT 1 FROM sqlite_master WHERE name='observation_commits' AND type='table'").fetchone()
++            if table:
++                for row in db.execute("""
++                    SELECT c.*, r.payload FROM observation_commits c
++                    JOIN runs r ON r.id=c.run_id AND r.status IN ('ok','recovered')
++                """):
++                    committed[row["attempt_id"]] = dict(row)
++            if db.execute("SELECT 1 FROM sqlite_master WHERE name='authorized_commits' AND type='table'").fetchone():
++                authorized = {row["attempt_id"]: (row["authority"], row["instance_id"])
++                              for row in db.execute("SELECT * FROM authorized_commits")}
++    labels = defaultdict(list)
++    damaged = []
++    seen = set()
++    for path in sorted((root / "attempts").glob("*.json")):
++        scheduled = None
++        try:
++            receipt_blob = path.read_bytes()
++            receipt = json.loads(receipt_blob)
++            attempt_id = receipt["attempt_id"]
++            scheduled = receipt["scheduled_date"]
++            if attempt_id in seen or path.name not in (f"{attempt_id}.json", f"{attempt_id}.pending.json"):
++                raise ValueError("Conflicting receipt identity")
++            seen.add(attempt_id)
++            if receipt["outcome"] == "busy":
++                continue
++            kind = receipt.get("observation_kind", "evidence_missing")
++            if path.name.endswith(".pending.json"):
++                kind = "evidence_missing"
++            if kind in ("duplicate", "fixture", "missing"):
++                continue
++            if kind in ("on_time", "late_same_day", "late_commit", "early_observation", "historical_backfill"):
++                record = committed.get(attempt_id)
++                stages = {stage["phase"]: stage for stage in receipt["stages"]}
++                if not record or record["scheduled_date"] != scheduled:
++                    raise ValueError("Missing linked transaction")
++                run = json.loads(record["payload"])
++                snapshot = (root / record["snapshot"]).resolve()
++                if (run.get("attempt_id") != attempt_id or not snapshot.is_relative_to(root / "snapshots")
++                        or hashlib.sha256(snapshot.read_bytes()).hexdigest() != stages["snapshot_saved"]["file_sha256"]
++                        or run.get("data_sha256") != stages["snapshot_saved"]["rows_sha256"]
++                        or record["captured_at"] != stages["snapshot_saved"]["captured_at"]
++                        or run.get("snapshot") != record["snapshot"]
++                        or stages["ledger_committed"]["run_id"] != record["run_id"]):
++                    raise ValueError("Snapshot or transaction binding mismatch")
++                phase_times = [datetime.fromisoformat(stages[phase]["at_utc"]) for phase in (
++                    "request_started", "request_finished", "snapshot_saved", "ledger_commit_started",
++                    "ledger_committed")]
++                captured = datetime.fromisoformat(record["captured_at"]).astimezone(timezone.utc)
++                if (phase_times != sorted(phase_times) or not phase_times[1] <= captured <= phase_times[2]
++                        or kind != observation_kind(scheduled, captured, phase_times[-1])
++                        or stages["request_finished"].get("transport") != "response_read"
++                        or phase_times[-1] > checked_at):
++                    raise ValueError("Unverifiable observation timing")
++                for day, label in receipt.get("execution_day_kinds", {}).items():
++                    if label == "historical_backfill" and day in stages["ledger_commit_started"]["execution_dates"]:
++                        labels[day].append(label)
++            if kind == "on_time":
++                if receipt.get("trigger") == "manual" and not receipt.get("scheduler_instance_id"):
++                    kind = "manual_on_time"
++                elif (scheduler_authority is None
++                      or authorized.get(attempt_id) != (scheduler_authority.fingerprint, receipt.get("scheduler_instance_id"))
++                      or not scheduler_authority.receipt_verified(receipt, receipt_blob, root, receipt_seals.get(attempt_id))):
++                    kind = "source_unverified"
++                else:
++                    from strategies.market_data import verify_snapshot_identity
++
++                    verify_snapshot_identity(json.loads(snapshot.read_bytes())["metadata"])
++                    if phase_times[0] < observation_window(scheduled)[0]:
++                        raise ValueError("Request started before its scheduled window")
++            labels[scheduled].append(kind)
++        except (AttributeError, KeyError, OSError, TypeError, ValueError):
++            damaged.append(path.name)
++            if scheduled:
++                labels[scheduled].append("evidence_missing")
++    results = []
++    for offset in range(days):
++        day = (start + timedelta(days=offset)).isoformat()
++        status = expected_window_status(labels[day])
++        if observation_window(day)[1] > checked_at and status not in ("on_time", "late"):
++            status = "not_due"
++        results.append({"date": day, "status": status, "labels": labels[day]})
++    return {"checked_at_utc": checked_at.isoformat(), "days": results, "unverified_receipts": damaged,
++            "review_ready": not damaged and all(row["status"] != "not_due" for row in results),
++            "all_slots_on_time": bool(results) and not damaged and all(row["status"] == "on_time" for row in results),
++            "acceptance": "requires_manual_review"}
++
++
++def main():
++    import argparse
++
++    parser = argparse.ArgumentParser(description="Review paper observation receipts without writing the ledger")
++    parser.add_argument("--root", type=Path, required=True)
++    parser.add_argument("--start", type=date.fromisoformat, required=True)
++    parser.add_argument("--days", type=int, choices=(7, 28), required=True)
++    parser.add_argument("--scheduler-key", type=Path, help="Independently provisioned raw Ed25519 public key")
++    parser.add_argument("--receipt-seals", type=Path, help="JSON mapping of attempt IDs to externally signed receipt seals")
++    args = parser.parse_args()
++    if bool(args.scheduler_key) != bool(args.receipt_seals):
++        parser.error("Both scheduler key and receipt seals are required to verify natural origin")
++    authority = None
++    seals = None
++    if args.scheduler_key:
++        from strategies.paper_scheduler import SchedulerAuthority
++
++        authority = SchedulerAuthority(args.scheduler_key.read_bytes())
++        seals = json.loads(args.receipt_seals.read_bytes())
++        if not isinstance(seals, dict):
++            parser.error("Receipt seals must be a JSON mapping")
++    print(json.dumps(review_windows(args.root, args.start, args.days, utc_now(),
++                                    scheduler_authority=authority, receipt_seals=seals),
++                     ensure_ascii=True, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/strategies/paper_scheduler.py
+@@ -0,0 +1,77 @@
++"""Verify independently issued scheduler grants and finalized-receipt seals.
++
++The launcher and reviewer must provision the public key independently of the
++workload. No signing key, scheduler adapter or live enrollment is part of M2A.
++"""
++import hashlib
++import json
++from datetime import datetime, timedelta, timezone
++
++from strategies.paper_observation import observation_window
++
++
++def signing_bytes(purpose, value):
++    return (purpose + "\n" + json.dumps(value, sort_keys=True, separators=(",", ":"),
++                                         ensure_ascii=True, allow_nan=False)).encode("ascii")
++
++
++def utc_stamp(value):
++    stamp = datetime.fromisoformat(value)
++    if stamp.utcoffset() != timedelta(0):
++        raise ValueError("Scheduler timestamp must be UTC")
++    return stamp.astimezone(timezone.utc)
++
++
++class SchedulerAuthority:
++    def __init__(self, public_key):
++        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
++
++        self.key = Ed25519PublicKey.from_public_bytes(public_key)
++    @property
++    def fingerprint(self):
++        return hashlib.sha256(self.key.public_bytes_raw()).hexdigest()
++
++    def verify(self, envelope, purpose, expected):
++        from cryptography.exceptions import InvalidSignature
++
++        try:
++            if envelope["payload"] != expected:
++                return False
++            self.key.verify(bytes.fromhex(envelope["signature"]), signing_bytes(purpose, expected))
++            return True
++        except (InvalidSignature, KeyError, TypeError, ValueError):
++            return False
++
++    def grant_instance(self, receipt, root):
++        try:
++            fields = ("attempt_id", "pid", "process_started_at", "scheduled_date", "code_sha256_at_load")
++            expected = {field: receipt[field] for field in fields}
++            expected["root"] = str(root)
++            expected["attempt_started_at"] = receipt["stages"][0]["at_utc"]
++            proof = receipt["scheduler_grant"]
++            payload = proof["payload"]
++            for field in ("instance_id", "triggered_at", "process_created_at"):
++                expected[field] = payload[field]
++            instance = expected["instance_id"]
++            start = utc_stamp(expected["attempt_started_at"])
++            due, _ = observation_window(expected["scheduled_date"])
++            delivered, created, sampled = map(utc_stamp, (expected["triggered_at"],
++                                      expected["process_created_at"], expected["process_started_at"]))
++            if (not isinstance(instance, str) or not instance.strip()
++                    or not due <= delivered <= created <= sampled <= start
++                    or start.date() != due.date()
++                    or not self.verify(proof, "por-scheduler-grant-v1", expected)):
++                return None
++            return instance
++        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
++            return None
++
++    def receipt_verified(self, receipt, blob, root, seal):
++        instance = self.grant_instance(receipt, root)
++        return bool(instance and instance == receipt.get("scheduler_instance_id")
++                    and self.verify(seal, "por-scheduler-receipt-v1", {
++                        "attempt_id": receipt["attempt_id"],
++                        "instance_id": instance,
++                        "receipt_sha256": hashlib.sha256(blob).hexdigest(),
++                    }))
++
+--- a/strategies/paper_trader.py
++++ b/strategies/paper_trader.py
+@@ -6,6 +6,7 @@
+ import argparse
+ import contextlib
+ import csv
++import hashlib
+ import json
+ import os
+ from pathlib import Path
+@@ -19,10 +20,20 @@
+ if __package__ in (None, ""):
+     sys.path.insert(0, str(ROOT))
+ from strategies.execution import FEE, SLIPPAGE, buy_fill, crossover, sell_fill
+-from strategies.market_data import fetch_snapshot, parse_daily_rows, snapshot_from_rows
++from strategies.market_data import MarketIdentityError, fetch_snapshot, parse_daily_rows, snapshot_from_rows, verify_snapshot_identity
++from strategies.paper_observation import (
++    Attempt, ObserverBusy, error_kind, lease, observation_kind, observation_window, reconcile, record_busy, utc_now,
++)
++
++from strategies.paper_scheduler import SchedulerAuthority
+ 
+ DEFAULT_DATA = ROOT / "runtime/paper_v2"
+ MODEL = {"version": 2, "fast": 20, "slow": 60, "fee": FEE, "slippage": SLIPPAGE, "execution": "daily_open_model"}
++PROCESS_STARTED_AT = utc_now()
++PROCESS_CODE = {
++    name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
++    for name in ("paper_trader.py", "paper_observation.py", "paper_scheduler.py", "market_data.py", "execution.py")
++}
+ INITIAL = {"cash": 10000.0, "pos": 0.0, "entry_capital": 0.0, "entry_price": 0.0, "entry_date": "", "last_execution_date": ""}
+ 
+ 
+@@ -53,6 +64,18 @@
+                 action TEXT NOT NULL, cash REAL NOT NULL, pos REAL NOT NULL,
+                 mark REAL NOT NULL, equity REAL NOT NULL, final INTEGER NOT NULL,
+                 data_sha256 TEXT NOT NULL);
++            CREATE TABLE IF NOT EXISTS observation_commits (
++                attempt_id TEXT PRIMARY KEY,
++                scheduled_date TEXT NOT NULL,
++                run_id INTEGER NOT NULL,
++                snapshot TEXT NOT NULL,
++                captured_at TEXT NOT NULL);
++            CREATE INDEX IF NOT EXISTS observation_commits_date ON observation_commits (scheduled_date);
++            CREATE TABLE IF NOT EXISTS authorized_commits (
++                attempt_id TEXT PRIMARY KEY,
++                authority TEXT NOT NULL,
++                instance_id TEXT NOT NULL,
++                UNIQUE (authority, instance_id));
+             CREATE TABLE IF NOT EXISTS runs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL,
+                 status TEXT NOT NULL, payload TEXT NOT NULL);
+@@ -110,14 +133,90 @@
+     export_views(data_dir)
+ 
+ 
+-def run_once(data_dir=DEFAULT_DATA, now=None, snapshot=None):
+-    explicit_time = now is not None
+-    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+-    directory = Path(data_dir)
++def run_once(data_dir=DEFAULT_DATA, now=None, snapshot=None, *, trigger="manual",
++             scheduled_date=None, clock=utc_now, scheduler_authority=None, issue_grant=None):
++    instant = now or clock()
++    if instant.tzinfo is None:
++        raise ValueError("Observation clock must be timezone-aware")
++    instant = instant.astimezone(timezone.utc)
++    scheduled_date = scheduled_date or instant.date().isoformat()
++    if scheduled_date != instant.date().isoformat():
++        raise ValueError("Scheduled date must be the current UTC observation date")
+     try:
+-        snapshot = fetch_snapshot() if snapshot is None else snapshot
++        with lease(data_dir, "writer.lock", wait_seconds=10 if snapshot is not None else 0) as directory:
++            with database(directory) as db:
++                if any((directory / "attempts").glob("*.pending.json")):
++                    committed = {row["attempt_id"]: dict(row) for row in db.execute("SELECT * FROM observation_commits")}
++                    reconcile(directory, committed)
++            attempt = Attempt(directory, clock, trigger, PROCESS_STARTED_AT, scheduled_date, PROCESS_CODE)
++            if (directory / "STOP").exists():
++                attempt.finish("stopped", observation_kind="missing")
++                return {"status": "stopped", "attempt_id": attempt.id, "processed_days": 0}
++            authorized = None
++            if scheduler_authority is not None or issue_grant is not None:
++                try:
++                    if (type(scheduler_authority) is not SchedulerAuthority or issue_grant is None
++                            or snapshot is not None or now is not None):
++                        raise ValueError("Scheduler proof requires a verifier, issuer and non-injected observation")
++                    challenge = {key: attempt.value[key] for key in (
++                        "attempt_id", "pid", "process_started_at", "scheduled_date", "code_sha256_at_load")}
++                    challenge["code_sha256_at_load"] = dict(challenge["code_sha256_at_load"])
++                    challenge["root"] = str(directory)
++                    challenge["attempt_started_at"] = attempt.value["stages"][0]["at_utc"]
++                    # The issuer runs outside the workload trust boundary.
++                    attempt.value["scheduler_grant"] = issue_grant(challenge)
++                    instance = scheduler_authority.grant_instance(attempt.value, directory)
++                    if instance is None:
++                        raise ValueError("Unverified scheduler grant")
++                    authorized = (scheduler_authority.fingerprint, instance)
++                    attempt.value["scheduler_instance_id"] = instance
++                    attempt.mark("scheduler_grant_verified")
++                except Exception as error:
++                    attempt.value.pop("scheduler_grant", None)
++                    attempt.finish("scheduler_rejected", observation_kind="evidence_missing",
++                                   error_class=error_kind(error))
++                    raise
++            due, _ = observation_window(scheduled_date)
++            duplicate = False
++            if snapshot is None:
++                with database(directory) as db:
++                    if authorized:
++                        duplicate = db.execute("""
++                            SELECT 1 FROM authorized_commits a JOIN observation_commits c USING (attempt_id)
++                            WHERE a.authority=? AND (c.scheduled_date=? OR a.instance_id=?)
++                        """, (authorized[0], scheduled_date, authorized[1])).fetchone() is not None
++                    else:
++                        for row in db.execute("SELECT captured_at FROM observation_commits WHERE scheduled_date=?", (scheduled_date,)):
++                            captured = datetime.fromisoformat(row["captured_at"])
++                            if captured.date().isoformat() == scheduled_date and (captured >= due) == (instant >= due):
++                                duplicate = True
++                                break
++            if duplicate:
++                # Repair any projection interrupted after commit without another request.
++                try:
++                    export_views(directory)
++                except Exception as error:
++                    attempt.finish("projection_error", observation_kind="evidence_missing", error_class=error_kind(error))
++                    raise
++                attempt.finish("duplicate", observation_kind="duplicate")
++                return {"status": "duplicate", "attempt_id": attempt.id, "processed_days": 0}
++            return _observe(directory, instant, now is not None, snapshot, attempt, clock, authorized)
++    except ObserverBusy:
++        record_busy(Path(data_dir).resolve(), clock, trigger, PROCESS_STARTED_AT, scheduled_date)
++        return {"status": "busy", "processed_days": 0}
++
++
++def _observe(directory, now, explicit_time, snapshot, attempt, clock, authorized):
++    committed = False
++    injected = snapshot is not None
++    try:
++        if injected:
++            attempt.mark("snapshot_injected")
++        else:
++            snapshot = fetch_snapshot(request_stage=attempt.mark, clock=clock)
+         if not explicit_time:
+-            now = datetime.now(timezone.utc)
++            now = clock().astimezone(timezone.utc)
++        verify_snapshot_identity(snapshot["metadata"])
+         validated = snapshot_from_rows(snapshot["rows"], now, snapshot["metadata"]["source"])
+         if validated["metadata"]["sha256"] != snapshot["metadata"]["sha256"]:
+             raise ValueError("Snapshot fingerprint mismatch")
+@@ -128,8 +227,11 @@
+         dates, prices = [c.date for c in candles], [c.close for c in candles]
+         snapshots = directory / "snapshots"
+         snapshots.mkdir(parents=True, exist_ok=True)
+-        name = now.strftime("%Y%m%dT%H%M%S%fZ") + "_" + snapshot["metadata"]["sha256"][:12] + ".json"
++        name = f"{now:%Y%m%dT%H%M%S%fZ}_{snapshot['metadata']['sha256'][:12]}_{attempt.id}.json"
++        attempt.mark("snapshot_publish_started", snapshot=f"snapshots/{name}")
+         atomic_json(snapshots / name, snapshot)
++        attempt.mark("snapshot_saved", file_sha256=hashlib.sha256((snapshots / name).read_bytes()).hexdigest(),
++                     rows_sha256=snapshot["metadata"]["sha256"], captured_at=fetched_at.isoformat())
+         with database(directory) as db:
+             db.execute("BEGIN IMMEDIATE")
+             try:
+@@ -147,6 +249,7 @@
+                     start = len(candles) - 1
+                 previous_run = db.execute("SELECT status FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+                 count = 0
++                observed_days = []
+                 for index in range(start, len(candles)):
+                     signal = crossover(prices, MODEL["fast"], MODEL["slow"], index - 1)
+                     candle = candles[index]
+@@ -172,12 +275,14 @@
+                     db.execute("INSERT INTO daily VALUES (?,?,?,?,?,?,?,?,?,?)", (candle.date, dates[index - 1], now.isoformat(), action, state["cash"], state["pos"], candle.close, state["cash"] + state["pos"] * candle.close, int(final), snapshot["metadata"]["sha256"]))
+                     state["last_execution_date"] = candle.date
+                     count += 1
++                    observed_days.append(candle.date)
+                 for candle in candles:
+                     db.execute("UPDATE daily SET mark=?,equity=cash+pos*?,final=?,data_sha256=?,observed_at=? WHERE date=?", (candle.close, candle.close, int(candle.date < dates[-1]), snapshot["metadata"]["sha256"], now.isoformat(), candle.date))
+                 set_meta(db, "model", MODEL)
+                 set_meta(db, "state", state)
+                 health = {
+                     "status": "recovered" if previous_run and previous_run[0] == "error" else "ok",
++                    "attempt_id": attempt.id,
+                     "observed_at": now.isoformat(), "fetched_at": snapshot["metadata"]["fetched_at"],
+                     "source": snapshot["metadata"]["source"], "latest_closed_date": dates[-2],
+                     "unconfirmed_date": dates[-1], "processed_days": count,
+@@ -188,16 +293,49 @@
+                     "data_sha256": snapshot["metadata"]["sha256"], "snapshot": f"snapshots/{name}",
+                     "next_check_at": (now + timedelta(seconds=seconds_until_next_check(now))).isoformat(),
+                 }
+-                db.execute("INSERT INTO runs (observed_at,status,payload) VALUES (?,?,?)", (now.isoformat(), health["status"], json.dumps(health, allow_nan=False)))
++                cursor = db.execute("INSERT INTO runs (observed_at,status,payload) VALUES (?,?,?)", (now.isoformat(), health["status"], json.dumps(health, allow_nan=False)))
++                db.execute("INSERT INTO observation_commits VALUES (?,?,?,?,?)",
++                           (attempt.id, attempt.value["scheduled_date"], cursor.lastrowid,
++                            health["snapshot"], fetched_at.isoformat()))
++                if authorized:
++                    db.execute("INSERT INTO authorized_commits VALUES (?,?,?)", (attempt.id, *authorized))
++                attempt.mark("ledger_commit_started", run_id=cursor.lastrowid, execution_dates=observed_days)
+                 db.execute("COMMIT")
++                committed = True
+             except BaseException:
+-                db.execute("ROLLBACK")
++                if db.in_transaction:
++                    db.execute("ROLLBACK")
+                 raise
++        confirmed = attempt.mark("ledger_committed", run_id=cursor.lastrowid)
++        phase_times = [datetime.fromisoformat(stage["at_utc"]) for stage in attempt.value["stages"]]
++        comparable_time = confirmed if phase_times == sorted(phase_times) else None
++        captured = fetched_at.astimezone(timezone.utc)
++        kind = "fixture" if injected else observation_kind(attempt.value["scheduled_date"], captured, comparable_time)
++        day_kinds = {
++            day: ("fixture" if injected else observation_kind(day, captured, comparable_time))
++            for day in observed_days
++        }
++        attempt.value.update(observation_kind=kind, execution_day_kinds=day_kinds)
+         export_views(directory)
++        attempt.mark("views_exported")
++        attempt.finish("committed")
+         print(json.dumps(health, ensure_ascii=False), flush=True)
+         return health
+     except Exception as error:
+-        record_error(directory, now, error)
++        if attempt.pending.exists():
++            if isinstance(error, MarketIdentityError):
++                evidence = attempt.pending.with_name(f"{attempt.id}.rejected-response.bin")
++                with evidence.open("xb") as handle:
++                    handle.write(error.body)
++                    handle.flush()
++                    os.fsync(handle.fileno())
++                attempt.mark("market_identity_rejected", evidence=evidence.name,
++                             sha256=hashlib.sha256(error.body).hexdigest(), reason=str(error))
++            attempt.finish("projection_or_receipt_error" if committed else "failed",
++                           observation_kind=attempt.value.get("observation_kind", "evidence_missing" if committed else "failed"),
++                           error_class=error_kind(error))
++        if not committed:
++            record_error(directory, now, error)
+         raise
+ 
+ 
+@@ -213,7 +351,7 @@
+     path = Path(data_dir) / "paper.sqlite3"
+     if not path.exists():
+         return {"status": "never_run"}
+-    with database(data_dir) as db:
++    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+         latest = db.execute("SELECT payload FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+     if latest is None:
+         return {"status": "never_run"}
+@@ -226,22 +364,46 @@
+     return health
+ 
+ 
+-def run_loop(data_dir):
+-    directory = Path(data_dir)
+-    directory.mkdir(parents=True, exist_ok=True)
++def wait_for_due(stop, due, clock=utc_now, sleep=time.sleep):
++    while not stop.exists():
++        remaining = (due - clock()).total_seconds()
++        if remaining <= 0:
++            break
++        sleep(min(1, remaining))
++
++
++def run_loop(data_dir, *, clock=utc_now):
++    try:
++        with lease(data_dir, "runner.lock") as directory:
++            _run_loop(directory, clock)
++    except ObserverBusy:
++        print("Paper observer runner already active.", file=sys.stderr)
++
++
++def _run_loop(directory, clock):
+     stop = directory / "STOP"
+-    stop.unlink(missing_ok=True)
+-    atomic_json(directory / "runner.json", {"pid": os.getpid(), "started_at": datetime.now(timezone.utc).isoformat(), "mode": MODEL["execution"]})
++    if stop.exists():
++        return
++    atomic_json(directory / "runner.json", {"pid": os.getpid(), "started_at": clock().isoformat(), "mode": MODEL["execution"]})
++    trigger = "loop_start"
+     while not stop.exists():
+         try:
+-            run_once(directory)
+-            delay = seconds_until_next_check(datetime.now(timezone.utc))
++            result = run_once(directory, trigger=trigger, clock=clock)
++            if result is not None and result.get("status") == "stopped":
++                break
++            retry = result is not None and result.get("status") == "busy"
+         except Exception as error:
+             print(f"Paper observer error; retrying in 60s: {error}", file=sys.stderr, flush=True)
+-            delay = 60
+-        deadline = time.monotonic() + delay
+-        while not stop.exists() and time.monotonic() < deadline:
+-            time.sleep(min(1, max(0, deadline - time.monotonic())))
++            retry = True
++        if retry:
++            trigger = "retry"
++            deadline = time.monotonic() + 60
++            while not stop.exists() and time.monotonic() < deadline:
++                time.sleep(min(1, max(0, deadline - time.monotonic())))
++        elif not stop.exists():
++            trigger = "scheduled"
++            now = clock()
++            wait_for_due(stop, now + timedelta(seconds=seconds_until_next_check(now)), clock)
+ 
+ 
+ def main():
+@@ -249,6 +411,8 @@
+     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+     mode = parser.add_mutually_exclusive_group()
+     mode.add_argument("--loop", action="store_true")
++    mode.add_argument("--scheduled-once", action="store_true",
++                      help="One-shot observer entry point for a separately approved scheduler")
+     mode.add_argument("--status", action="store_true")
+     mode.add_argument("--stop", action="store_true")
+     args = parser.parse_args()
+@@ -262,7 +426,8 @@
+     elif args.loop:
+         run_loop(args.data_dir)
+     else:
+-        run_once(args.data_dir)
++        health = run_once(args.data_dir, trigger="scheduled" if args.scheduled_once else "manual")
++        return 0 if health["status"] in ("ok", "recovered", "duplicate") else 2
+     return 0
+ 
+ 
+--- /dev/null
++++ b/tests/test_paper_m2a.py
+@@ -0,0 +1,159 @@
++"""Offline M3-A counterexamples and positive scheduler evidence fixtures."""
++from datetime import datetime, timedelta, timezone
++import hashlib
++import io
++import json
++from pathlib import Path
++import sqlite3
++from contextlib import closing, redirect_stdout
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++
++from strategies import market_data as market, paper_observation as observation, paper_trader as trader
++from strategies.paper_scheduler import SchedulerAuthority, signing_bytes
++
++
++class SchedulerAndMarketTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name).resolve()
++        self.due = datetime(2026, 11, 10, 0, 10, tzinfo=timezone.utc)
++        self.now = self.due + timedelta(minutes=2)
++        self.started = self.due + timedelta(seconds=2)
++        start_patch = patch.object(trader, "PROCESS_STARTED_AT", self.started)
++        start_patch.start()
++        self.addCleanup(start_patch.stop)
++        self.key = Ed25519PrivateKey.generate()
++        self.authority = SchedulerAuthority(self.key.public_key().public_bytes_raw())
++
++    def response(self, pair="XXBTZUSD", close=100, url=market.SOURCE):
++        start = self.now.replace(hour=0, minute=0) - timedelta(days=65)
++        rows = [[int((start + timedelta(days=i)).timestamp()), 100, max(101, close), 99, close]
++                for i in range(66)]
++        body = json.dumps({"error": [], "result": {pair: rows, "last": 0}}).encode()
++        response = io.BytesIO(body)
++        response.geturl = lambda: url
++        return response
++
++    def sign(self, scope, payload, key=None):
++        return {"payload": payload, "signature": (key or self.key).sign(signing_bytes(scope, payload)).hex()}
++
++    def grant(self, challenge, key=None, instance="scheduler-42"):
++        return self.sign("por-scheduler-grant-v1", {
++            **challenge, "instance_id": instance, "triggered_at": self.due.isoformat(),
++            "process_created_at": (self.due + timedelta(seconds=1)).isoformat(),
++        }, key)
++
++    def observe(self, *, trigger="scheduled", grant=None, authority=None, response=None):
++        with patch.object(market.urllib.request, "urlopen", return_value=response or self.response()) as opener:
++            with redirect_stdout(io.StringIO()):
++                record = trader.run_once(self.root, trigger=trigger, clock=lambda: self.now,
++                                         scheduler_authority=authority, issue_grant=grant)
++        return record, opener.call_count
++
++    def review(self, seals=None, authority=None):
++        return observation.review_windows(self.root, self.due.date(), 1, self.due + timedelta(days=1),
++                                          scheduler_authority=authority, receipt_seals=seals)
++
++    def seal(self, attempt_id, key=None):
++        f = self.root / "attempts" / f"{attempt_id}.json"
++        receipt = json.loads(f.read_bytes())
++        return self.sign("por-scheduler-receipt-v1", {
++            "attempt_id": attempt_id, "instance_id": receipt["scheduler_instance_id"],
++            "receipt_sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
++        }, key)
++
++    def test_caller_label_and_unverified_seal_do_not_count(self):
++        record, _ = self.observe()
++        attempt_id = record["attempt_id"]
++        self.assertFalse(self.review()["all_slots_on_time"])
++        self.assertFalse(self.review({attempt_id: self.seal(attempt_id)}, self.authority)["all_slots_on_time"])
++
++    def test_valid_grant_requires_final_receipt_seal_and_rejects_tampering(self):
++        record, _ = self.observe(grant=self.grant, authority=self.authority)
++        aid = record["attempt_id"]
++        self.assertFalse(self.review(authority=self.authority)["all_slots_on_time"])
++        foreign = Ed25519PrivateKey.generate()
++        self.assertFalse(self.review({aid: self.seal(aid, foreign)}, self.authority)["all_slots_on_time"])
++        seals = {aid: self.seal(aid)}
++        self.assertTrue(self.review(seals, self.authority)["all_slots_on_time"])
++        file = self.root / "attempts" / f"{aid}.json"
++        file.write_bytes(file.read_bytes() + b" ")
++        self.assertFalse(self.review(seals, self.authority)["all_slots_on_time"])
++
++    def test_forged_or_replayed_grant_stops_before_request(self):
++        foreign = Ed25519PrivateKey.generate()
++        for issuer in (
++            lambda challenge: self.grant(challenge, foreign),
++            lambda challenge: self.grant({**challenge, "pid": challenge["pid"] + 1}),
++            lambda challenge: self.grant({**challenge, "attempt_id": "earlier-attempt"}),
++        ):
++            with patch.object(market.urllib.request, "urlopen") as opener:
++                with self.assertRaisesRegex(ValueError, "Unverified scheduler grant"):
++                    trader.run_once(self.root, scheduler_authority=self.authority, issue_grant=issuer,
++                                    clock=lambda: self.now)
++                opener.assert_not_called()
++
++    def test_manual_commit_does_not_consume_verified_daily_request(self):
++        manual, calls = self.observe(trigger="manual")
++        self.assertEqual(calls, 1)
++        self.assertEqual(manual["processed_days"], 1)
++        self.now += timedelta(minutes=1)
++        scheduled, calls = self.observe(grant=self.grant, authority=self.authority,
++                                        response=self.response(close=110))
++        self.assertEqual((scheduled["processed_days"], calls, scheduled["equity"]), (0, 1, 10000))
++        repeat, calls = self.observe(grant=lambda c: self.grant(c, instance="scheduler-43"),
++                                     authority=self.authority)
++        self.assertEqual((repeat["status"], calls), ("duplicate", 0))
++        with closing(sqlite3.connect(self.root / "paper.sqlite3")) as db:
++            self.assertEqual(db.execute("SELECT count(*), max(mark) FROM daily").fetchone(), (1, 110))
++        aid = scheduled["attempt_id"]
++        self.assertTrue(self.review({aid: self.seal(aid)}, self.authority)["all_slots_on_time"])
++
++    def test_verified_commit_interruption_does_not_reissue_request_or_count_on_time(self):
++        original = observation.Attempt.mark
++        def interrupted(attempt, stage, **fields):
++            if stage == "ledger_committed":
++                raise KeyboardInterrupt
++            return original(attempt, stage, **fields)
++        with patch.object(observation.Attempt, "mark", interrupted):
++            with self.assertRaises(KeyboardInterrupt):
++                self.observe(grant=self.grant, authority=self.authority)
++        resumed, calls = self.observe(grant=self.grant, authority=self.authority)
++        self.assertEqual((resumed["status"], calls), ("duplicate", 0))
++        self.assertFalse(self.review(authority=self.authority)["all_slots_on_time"])
++        with closing(sqlite3.connect(self.root / "paper.sqlite3")) as db:
++            self.assertEqual(db.execute("SELECT count(*) FROM daily").fetchone()[0], 1)
++
++    def test_wrong_missing_or_redirected_market_never_commits_and_preserves_raw(self):
++        missing = io.BytesIO(b'{"error":[],"result":{"last":0}}')
++        missing.geturl = lambda: market.SOURCE
++        for rejected in (self.response("XETHZUSD"), missing, self.response(url="https://unit.invalid/ohlc"),
++                         io.BytesIO(b'{"error":[],"result":{}}')):
++            raw = rejected.getvalue()
++            with self.assertRaises(market.MarketIdentityError):
++                self.observe(response=rejected)
++            self.assertTrue(any(p.read_bytes() == raw for p in (self.root / "attempts").glob("*.bin")))
++        self.assertFalse((self.root / "snapshots").exists())
++        with closing(sqlite3.connect(self.root / "paper.sqlite3")) as db:
++            self.assertEqual(db.execute("SELECT count(*) FROM daily").fetchone()[0], 0)
++            self.assertEqual(db.execute("SELECT count(*) FROM observation_commits").fetchone()[0], 0)
++            self.assertEqual(db.execute("SELECT count(*) FROM runs WHERE status='error'").fetchone()[0], 4)
++
++
++
++    def test_other_authority_does_not_consume_trusted_daily_slot(self):
++        foreign = Ed25519PrivateKey.generate()
++        other = SchedulerAuthority(foreign.public_key().public_bytes_raw())
++        first, calls = self.observe(grant=lambda c: self.grant(c, foreign), authority=other)
++        self.assertEqual(calls, 1)
++        self.assertFalse(self.review({first["attempt_id"]: self.seal(first["attempt_id"], foreign)},
++                                     self.authority)["all_slots_on_time"])
++        second, calls = self.observe(grant=self.grant, authority=self.authority)
++        self.assertEqual((calls, second["processed_days"]), (1, 0))
++        self.assertTrue(self.review({second["attempt_id"]: self.seal(second["attempt_id"])},
++                                    self.authority)["all_slots_on_time"])
+--- /dev/null
++++ b/tests/test_paper_observation.py
+@@ -0,0 +1,200 @@
++"""M2 contract tests. Every transport is synthetic and every ledger is temporary."""
++import contextlib
++import io
++import json
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++import socket
++import sqlite3
++import ssl
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from unittest import mock
++from urllib.error import URLError
++
++from strategies import market_data, paper_observation as evidence, paper_trader as trader
++
++
++def response(now):
++    stamp = now.replace(hour=0, minute=0, second=0, microsecond=0)
++    rows = [[int((stamp - timedelta(days=65-index)).timestamp()), 100, 101, 99, 100]
++            for index in range(66)]
++    payload = io.BytesIO(json.dumps({"error": [], "result": {"XXBTZUSD": rows, "last": 0}}).encode())
++    payload.geturl = lambda: market_data.SOURCE
++    return payload
++
++
++class ObservationTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++        self.now = datetime(2026, 11, 10, 0, 10, tzinfo=timezone.utc)
++
++    def read(self):
++        return [json.loads(p.read_bytes()) for p in (self.root / "attempts").glob("*.json")]
++
++    def run_fake(self, now=None):
++        now = now or self.now
++        with mock.patch.object(market_data.urllib.request, "urlopen", return_value=response(now)) as opener:
++            with contextlib.redirect_stdout(io.StringIO()):
++                result = trader.run_once(self.root, clock=lambda: now, trigger="scheduled")
++            return result, opener.call_count
++
++    def test_transport_stages_and_serial_duplicate(self):
++        first, calls = self.run_fake()
++        self.assertEqual(calls, 1)
++        second, calls = self.run_fake()
++        self.assertEqual(calls, 0)
++        self.assertEqual(second["status"], "duplicate")
++        receipt = next(x for x in self.read() if x["attempt_id"] == first["attempt_id"])
++        self.assertEqual(receipt["observation_kind"], "on_time")
++        self.assertEqual([x["phase"] for x in receipt["stages"]], [
++            "attempt_started", "request_started", "request_finished", "snapshot_publish_started",
++            "snapshot_saved", "ledger_commit_started", "ledger_committed", "views_exported", "attempt_finished"])
++        checked_at = self.now + timedelta(days=1)
++        review = evidence.review_windows(self.root, self.now.date(), 2, checked_at)
++        self.assertEqual([x["status"] for x in review["days"]], ["evidence_missing", "not_due"])
++        self.assertFalse(review["unverified_receipts"])
++        self.assertEqual(review["days"][0]["labels"], ["source_unverified"])
++
++    def test_backfill_late_and_window_missing_are_distinct(self):
++        self.run_fake()
++        later = self.now + timedelta(days=3, minutes=20)
++        self.assertEqual(self.run_fake(later)[0]["processed_days"], 3)
++        report = evidence.review_windows(self.root, self.now.date(), 5, later + timedelta(days=2))
++        self.assertEqual([x["status"] for x in report["days"]],
++                         ["evidence_missing", "historical_backfill", "historical_backfill", "late", "missing"])
++
++    def test_pending_crash_cannot_become_success_without_commit_time(self):
++        result, _ = self.run_fake()
++        path = self.root / "attempts" / (result["attempt_id"] + ".json")
++        payload = json.loads(path.read_bytes())
++        payload["outcome"] = "pending"
++        payload["stages"] = payload["stages"][:6]
++        del payload["observation_kind"]
++        path.unlink()
++        path.with_name(path.stem + ".pending.json").write_text(json.dumps(payload), encoding="utf-8")
++        self.assertEqual(self.run_fake()[0]["status"], "duplicate")
++        interrupted = next(x for x in self.read() if x["attempt_id"] == result["attempt_id"])
++        self.assertEqual(interrupted["outcome"], "interrupted_after_commit")
++        self.assertIsNotNone(interrupted["durable_run"])
++        review = evidence.review_windows(self.root, self.now.date(), 1, self.now + timedelta(hours=1))
++        self.assertEqual(review["days"][0]["status"], "evidence_missing")
++
++    def test_network_error_types_have_request_end_and_no_account_write(self):
++        for error, kind in ((TimeoutError("timeout"), "timeout"),
++                            (ssl.SSLCertVerificationError("certificate"), "tls"),
++                            (socket.gaierror("DNS"), "dns")):
++            with mock.patch.object(market_data.urllib.request, "urlopen", side_effect=URLError(error)):
++                with self.assertRaises(URLError):
++                    trader.run_once(self.root, clock=lambda: self.now)
++            item = next(x for x in self.read() if x.get("error_class") == kind)
++            self.assertEqual(item["outcome"], "failed")
++            stages = {x["phase"]: x for x in item["stages"]}
++            self.assertEqual(stages["request_finished"]["transport"], "failed")
++            self.assertNotIn("ledger_committed", stages)
++        self.assertEqual(self.run_fake()[0]["status"], "recovered")
++        with contextlib.closing(sqlite3.connect(self.root / "paper.sqlite3")) as db:
++            self.assertEqual(db.execute("select count(*) from daily").fetchone()[0], 1)
++
++    def test_stale_response_stops_before_publish_and_commit(self):
++        with mock.patch.object(market_data.urllib.request, "urlopen",
++                               return_value=response(self.now - timedelta(days=1))):
++            with self.assertRaisesRegex(ValueError, "Stale or future"):
++                trader.run_once(self.root, clock=lambda: self.now)
++        item, = self.read()
++        self.assertEqual(item["outcome"], "failed")
++        self.assertIn("request_finished", [x["phase"] for x in item["stages"]])
++        self.assertFalse((self.root / "snapshots").exists())
++
++    def test_snapshot_mismatch_fail_closed_for_review(self):
++        result, _ = self.run_fake()
++        path = self.root / result["snapshot"]
++        path.write_bytes(path.read_bytes() + b" ")
++        report = evidence.review_windows(self.root, self.now.date(), 1, self.now + timedelta(hours=1))
++        self.assertFalse(report["review_ready"])
++        self.assertTrue(report["unverified_receipts"])
++
++    def test_sleep_crosses_window_and_wall_regression_yields_no_false_success(self):
++        clock = [self.now - timedelta(minutes=1)]
++        stop = self.root / "STOP"
++        def sleep(seconds):
++            clock[0] += timedelta(hours=3)
++        trader.wait_for_due(stop, self.now, lambda: clock[0], sleep)
++        self.assertEqual(evidence.observation_kind(self.now.date().isoformat(), clock[0], clock[0]), "late_same_day")
++        self.assertEqual(evidence.observation_kind(self.now.date().isoformat(), self.now, self.now - timedelta(seconds=1)), "evidence_missing")
++        stop.touch()
++        with mock.patch.object(trader, "fetch_snapshot", side_effect=AssertionError("no fetch")):
++            trader.run_loop(self.root)
++            self.assertEqual(trader.run_once(self.root)["status"], "stopped")
++
++    def test_real_process_competition_and_ungraceful_exit_before_request_return(self):
++        child = r"""
++import sys, time
++from pathlib import Path
++from unittest import mock
++from strategies import market_data, paper_trader
++def audit(event, args):
++    if event in ('socket.connect','socket.getaddrinfo'):
++        raise AssertionError('Network forbidden')
++sys.addaudithook(audit)
++root=Path(sys.argv[1])
++def stalled(*args, **kwargs):
++    (root/'entered').touch()
++    time.sleep(120)
++with mock.patch.object(market_data.urllib.request,'urlopen', side_effect=stalled):
++    paper_trader.run_once(root)
++"""
++        with subprocess.Popen([sys.executable, "-B", "-c", child, str(self.root)],
++                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
++            try:
++                deadline = time.monotonic() + 10
++                while not (self.root / "entered").exists() and proc.poll() is None and time.monotonic() < deadline:
++                    time.sleep(.025)
++                self.assertTrue((self.root / "entered").exists())
++                with mock.patch.object(trader, "fetch_snapshot", side_effect=AssertionError("duplicate request")):
++                    self.assertEqual(trader.run_once(self.root)["status"], "busy")
++            finally:
++                proc.kill()
++                proc.communicate(timeout=10)
++        self.assertEqual(self.run_fake()[1], 1)
++        interrupted = next(x for x in self.read() if x["outcome"] == "interrupted")
++        self.assertEqual(interrupted["stages"][-1]["phase"], "request_started")
++        self.assertIsNone(interrupted["durable_run"])
++
++    def test_projection_failure_repairs_without_refetch(self):
++        with mock.patch.object(trader, "export_views", side_effect=OSError("projection")):
++            with self.assertRaisesRegex(OSError, "projection"):
++                self.run_fake()
++        result, count = self.run_fake()
++        self.assertEqual((result["status"], count), ("duplicate", 0))
++        self.assertTrue((self.root / "equity.csv").exists())
++        with contextlib.closing(sqlite3.connect(self.root / "paper.sqlite3")) as db:
++            self.assertEqual(db.execute("select count(*) from observation_commits").fetchone()[0], 1)
++
++
++    def test_manual_capture_is_not_counted_as_natural(self):
++        with mock.patch.object(market_data.urllib.request, "urlopen", return_value=response(self.now)):
++            with contextlib.redirect_stdout(io.StringIO()):
++                trader.run_once(self.root, clock=lambda: self.now)
++        value = evidence.review_windows(self.root, self.now.date(), 1, self.now + timedelta(hours=1))
++        self.assertEqual(value["days"][0]["labels"], ["manual_on_time"])
++        self.assertFalse(value["all_slots_on_time"])
++
++    def test_request_receipt_failure_stops_before_network(self):
++        original = evidence.save_receipt
++
++        def fail_request_start(path, receipt):
++            if receipt["stages"][-1]["phase"] == "request_started":
++                raise OSError("cannot durably record request")
++            original(path, receipt)
++
++        with mock.patch.object(evidence, "save_receipt", side_effect=fail_request_start):
++            with mock.patch.object(market_data.urllib.request, "urlopen") as opener:
++                with self.assertRaisesRegex(OSError, "durably record"):
++                    trader.run_once(self.root, clock=lambda: self.now)
++                opener.assert_not_called()
+--- a/tests/test_paper_runtime.py
++++ b/tests/test_paper_runtime.py
+@@ -157,7 +157,7 @@
+ 
+     def test_loop_retries_after_outage_and_accepts_graceful_stop(self):
+         calls = 0
+-        def run(*_):
++        def run(*_, **__):
+             nonlocal calls
+             calls += 1
+             if calls == 1:
+@@ -165,7 +165,7 @@
+             (self.directory / "STOP").touch()
+         with (
+             mock.patch.object(trader, "run_once", side_effect=run),
+-            mock.patch.object(trader.time, "monotonic", side_effect=[0, 61, 61]),
++            mock.patch.object(trader.time, "monotonic", side_effect=[0, 0, 61, 61]),
+             contextlib.redirect_stderr(io.StringIO()),
+         ):
+             trader.run_loop(self.directory)
+@@ -173,11 +173,13 @@
+ 
+     def test_fetch_snapshot_rejects_api_errors_and_validates_pair(self):
+         response = io.BytesIO(json.dumps({"error": ["EGeneral:Temporary lock"]}).encode())
++        response.geturl = lambda: market_data.SOURCE
+         with mock.patch.object(market_data.urllib.request, "urlopen", return_value=response):
+             with self.assertRaisesRegex(RuntimeError, "Kraken API error"):
+                 market_data.fetch_snapshot()
+         now, expected = self.observation(62)
+         response = io.BytesIO(json.dumps({"error": [], "result": {"last": 1, "XXBTZUSD": self.rows[:62]}}).encode())
++        response.geturl = lambda: market_data.SOURCE
+         with mock.patch.object(market_data.urllib.request, "urlopen", return_value=response):
+             self.assertEqual(market_data.fetch_snapshot(now), expected)
+ 
