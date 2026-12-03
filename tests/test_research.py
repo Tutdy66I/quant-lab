@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import math
 import pathlib
@@ -87,6 +88,49 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(a["selected_on_train"], b["selected_on_train"])
         self.assertEqual([row["train"] for row in a["candidates"]], [row["train"] for row in b["candidates"]])
         self.assertNotEqual([row["holdout"] for row in a["candidates"]], [row["holdout"] for row in b["candidates"]])
+
+    def test_invalid_close_fails_at_signal_warmup_and_final_valuation(self):
+        config = Config(2, 3)
+        for index in (0, 7):
+            for invalid in (math.nan, math.inf, -math.inf, 0, -1):
+                with self.subTest(index=index, invalid=invalid):
+                    candles = self.candles[:]
+                    candles[index] = replace(candles[index], close=invalid)
+                    with self.assertRaisesRegex(
+                        ValueError, rf"candle close at index {index} must be finite and positive"
+                    ):
+                        run_backtest(candles, config, 4)
+
+    def test_invalid_close_fails_at_volatility_warmup_boundary(self):
+        config = Config(2, 3, max_daily_vol=0.5, vol_window=5)
+        candles = candles_from_prices([100, 100, 100, 100, 100, 120, 120, 80])
+        self.assertEqual(len(run_backtest(candles, config, 6)["trades"]), 1)
+        candles[0] = replace(candles[0], close=math.nan)
+        with self.assertRaisesRegex(ValueError, "candle close at index 0 must be finite and positive"):
+            run_backtest(candles, config, 6)
+
+    def test_invalid_open_fails_even_without_a_trade(self):
+        baseline = candles_from_prices([100] * 8)
+        self.assertEqual(run_backtest(baseline, Config(2, 3), 4)["trades"], [])
+        for index in (4, 5):
+            for invalid in (math.nan, math.inf, -math.inf, 0, -1):
+                with self.subTest(index=index, invalid=invalid):
+                    candles = baseline[:]
+                    candles[index] = replace(candles[index], open=invalid)
+                    with self.assertRaisesRegex(
+                        ValueError, rf"candle open at index {index} must be finite and positive"
+                    ):
+                        run_backtest(candles, Config(2, 3), 4)
+
+    def test_invalid_unused_prices_outside_window_do_not_change_results(self):
+        config = Config(2, 3)
+        candles = candles_from_prices([100, *self.prices, 100], [100, *self.opens, 100])
+        baseline = run_backtest(candles, config, 5, 9)
+        self.assertEqual(len(baseline["trades"]), 1)
+        candles[0] = replace(candles[0], open=math.nan, close=math.inf)
+        candles[1] = replace(candles[1], open=0)
+        candles[9] = replace(candles[9], open=-1, close=math.nan)
+        self.assertEqual(run_backtest(candles, config, 5, 9), baseline)
 
     def test_snapshot_removes_unconfirmed_tail_and_rejects_bad_prices_or_gaps(self):
         raw = [[c.timestamp, c.open, c.high, c.low, c.close, 0, 1, 1] for c in self.candles]

@@ -69,12 +69,21 @@ def run_backtest(candles, config, start, end=None, fee=0.001, slippage=0.0005):
 
     close_loss is evaluated at a daily close and filled at the next open.
     It is not an intraday stop order and cannot cap realized losses at the threshold.
+    Close prices in the warm-up and run, and opens in the run, must be finite and positive.
     """
     end = len(candles) if end is None else end
     if not config.warmup <= start < end <= len(candles):
         raise ValueError("Invalid backtest interval or insufficient warm-up")
     if not all(math.isfinite(cost) and 0 <= cost < 1 for cost in (fee, slippage)):
         raise ValueError("fee and slippage must be finite values in [0, 1)")
+    # The first signal needs the oldest MA/volatility warm-up close; the
+    # last close marks equity even if no order is filled. In-window opens
+    # are eligible for execution, and the first prices the benchmark.
+    for field, first in (("close", start - config.warmup), ("open", start)):
+        for index in range(first, end):
+            price = getattr(candles[index], field)
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError(f"candle {field} at index {index} must be finite and positive")
     closes = [c.close for c in candles]
     cash, quantity = INITIAL_CASH, 0.0
     entry = None
