@@ -16,6 +16,15 @@ python tools/check_health.py
 
 同一入口也用于 Windows／Linux CI：复原 POR-1 归档并运行仓库单元测试，任一步失败均返回非零。CI 另做平台专属配置检查。
 
+要生成并重跑一份**仅用合成数据**的离线评估，请在仓库根目录执行：
+
+```console
+python -m strategies.offline_evaluation record --output evaluation.json
+python -m strategies.offline_evaluation verify evaluation.json
+```
+
+`record` 只创建新文件，可用 `--fee`、`--slippage`、`--fast`、`--slow` 等参数另存新场景。它记录合成数据 SHA-256、引擎源码指纹、策略配置、左闭右开窗口、成本模型与费率，以及收益摘要、逐笔交易、逐日权益和结果指纹。`verify` 不写文件；它使用同版本的本地合成输入重跑，并验证完整结果。保留生成记录时的 Git 提交，便于源码变化后复核；指纹用于复现对照，不是签名，也不是历史研究、真实盈利或生产准入证据。
+
 - [研发路线图](docs/roadmap.md)：当前工作、可验证的下一步和准入边界。
 - [POR-1 复核说明](docs/por1-archive-verification.md)：复原固定历史基线并比对 7 个文件；通过只证明归档可重建。
 - [QLIB-1A 封存与恢复条件](docs/archive/qlib-1a/README.md)：已验证范围与尚未通过的依赖、构建和运行验收。
