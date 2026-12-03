@@ -18,6 +18,25 @@ from strategies.history_study import annual_metrics, study
 from strategies.market_data import Candle
 
 
+ROOT = Path(__file__).resolve().parents[1]
+# This revision contains the four engine files whose SHA-256 values are
+# recorded in the original history v1 result, plus the input and artifacts.
+HISTORY_V1_COMMIT = '18a7e3ebd495f25e89029eaef7e65cf44a25faf0'
+HISTORY_V1_DATASET = 'data/history/binance_btcusdt_1d_v1'
+HISTORY_V1_PROTOCOL = 'docs/history_protocol_v1.json'
+HISTORY_V1_RESULT = 'data/history_study_v1.json'
+HISTORY_V1_REPORT = 'docs/长期历史验证报告.md'
+HISTORY_V1_ENGINES = ('research.py', 'execution.py', 'walk_forward.py', 'history_study.py')
+
+
+def rebuild_history(source, output, cwd):
+    env = {**os.environ, 'PYTHONPATH': str(source), 'PYTHONUTF8': '1'}
+    subprocess.run(
+        [sys.executable, '-B', '-m', 'strategies.history_study', '--output-root', str(output)],
+        cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL,
+    )
+
+
 def archive_fixture(month, alter=None):
     year, number = map(int, month.split('-'))
     start = int(datetime(year, number, 1, tzinfo=timezone.utc).timestamp())
@@ -118,19 +137,48 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             months('2025-02', '2024-12')
 
-    def test_saved_dataset_and_report_rebuild_offline_from_another_directory(self):
-        root = Path(__file__).resolve().parents[1]
-        dataset = root / 'data/history/binance_btcusdt_1d_v1'
-        candles, manifest = verify_dataset(dataset)
+    def test_history_v1_frozen_replay_matches_published_artifacts_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            source, output = temp / 'frozen', temp / 'output'
+            # Read exact Git blobs from local history without checking out over
+            # current work, fetching, or applying checkout line-ending filters.
+            archive = subprocess.check_output(
+                ['git', 'archive', '--format=zip', HISTORY_V1_COMMIT, 'strategies',
+                 HISTORY_V1_DATASET, HISTORY_V1_PROTOCOL, HISTORY_V1_RESULT, HISTORY_V1_REPORT],
+                cwd=ROOT,
+            )
+            with zipfile.ZipFile(io.BytesIO(archive)) as files:
+                files.extractall(source)
+            rebuild_history(source, output, temp)
+            for relative in (HISTORY_V1_RESULT, HISTORY_V1_REPORT, HISTORY_V1_PROTOCOL):
+                with self.subTest(artifact=relative):
+                    self.assertEqual((ROOT / relative).read_bytes(), (source / relative).read_bytes())
+                    if relative != HISTORY_V1_PROTOCOL:
+                        self.assertEqual((output / relative).read_bytes(), (source / relative).read_bytes())
+
+    def test_current_engine_matches_history_v1_results_and_records_current_source_hashes(self):
+        candles, manifest = verify_dataset(ROOT / HISTORY_V1_DATASET)
         self.assertEqual(len(candles), 3195)
         self.assertEqual(len(manifest['archives']), 105)
         with tempfile.TemporaryDirectory() as temp:
-            env = {**os.environ, 'PYTHONPATH': str(root), 'PYTHONUTF8': '1'}
-            subprocess.run([sys.executable, '-m', 'strategies.history_study', '--output-root', temp],
-                           cwd=temp, env=env, check=True, stdout=subprocess.DEVNULL)
-            for relative in ('data/history_study_v1.json', 'docs/长期历史验证报告.md'):
-                self.assertEqual((Path(temp) / relative).read_bytes(), (root / relative).read_bytes())
-            result = json.loads((Path(temp) / 'data/history_study_v1.json').read_text(encoding='utf-8'))
+            output = Path(temp) / 'output'
+            rebuild_history(ROOT, output, temp)
+            self.assertEqual((output / HISTORY_V1_REPORT).read_bytes(), (ROOT / HISTORY_V1_REPORT).read_bytes())
+            artifact = (ROOT / HISTORY_V1_RESULT).read_bytes()
+            frozen = json.loads(artifact)
+            result = json.loads((output / HISTORY_V1_RESULT).read_bytes())
+            self.assertEqual(result['engine_sha256'], {
+                name: sha256((ROOT / 'strategies' / name).read_bytes().replace(b'\r\n', b'\n'))
+                for name in HISTORY_V1_ENGINES
+            })
+            # Only the independently verified source provenance may change.
+            # Keep exact serialized equality for every other field of the study.
+            comparable = {**result, 'engine_sha256': frozen['engine_sha256']}
+            self.assertEqual(
+                (json.dumps(comparable, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8'),
+                artifact,
+            )
             self.assertEqual(len(result['daily_equity']), 2830)
             self.assertEqual(len(result['folds']), 45)
             self.assertEqual(result['daily_equity'][0]['date'], '2019-01-01')
