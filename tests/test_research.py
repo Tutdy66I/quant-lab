@@ -1,4 +1,5 @@
 from dataclasses import replace
+from fractions import Fraction
 import json
 import math
 import pathlib
@@ -38,6 +39,78 @@ class ResearchTests(unittest.TestCase):
         self.assertAlmostEqual(trade["pnl"], expected_final - 10000)
         self.assertEqual(result["summary"]["completed_trades"], 1)
         self.assertEqual(result["summary"]["win_rate_pct"], 0)
+
+    def test_costs_reconcile_two_trades_with_reinvestment_and_terminal_exit(self):
+        candles = candles_from_prices(self.prices + [120, 120], self.opens + [100, 110])
+        cases = (
+            ("zero", Fraction(0), Fraction(0)),
+            ("default", Fraction(1, 1000), Fraction(1, 2000)),
+            ("double", Fraction(1, 500), Fraction(1, 1000)),
+            ("fee only", Fraction(1, 10), Fraction(0)),
+            ("slippage only", Fraction(0), Fraction(1, 5)),
+            ("combined stress", Fraction(1, 10), Fraction(1, 5)),
+        )
+        for label, fee, slip in cases:
+            with self.subTest(costs=label):
+                result = run_backtest(candles, Config(2, 3), 4, fee=float(fee), slippage=float(slip))
+                first, second = result["trades"]
+                self.assertEqual(
+                    [(t["entry_date"], t["exit_date"], t["reason"], t["forced"])
+                     for t in (first, second)],
+                    [("2024-01-05", "2024-01-07", "cross_down", False),
+                     ("2024-01-10", "2024-01-10", "period_end", True)],
+                )
+
+                # Independent exact ledger from the fixed fill schedule. The
+                # second order spends only the cash recovered from the first.
+                capital = Fraction(10_000)
+                exit_balances, fees = [], []
+                first_units = None
+                for trade, raw_buy, raw_sell in ((first, 150, 90), (second, 110, 120)):
+                    paid, received = raw_buy * (1 + slip), raw_sell * (1 - slip)
+                    entry_fee = capital * fee
+                    units = (capital - entry_fee) / paid
+                    gross_proceeds = units * received
+                    exit_fee = gross_proceeds * fee
+                    ending_cash = gross_proceeds - exit_fee
+                    for field, expected in (
+                        ("capital", capital), ("entry_price", paid), ("exit_price", received),
+                        ("quantity", units), ("buy_fee", entry_fee), ("sell_fee", exit_fee),
+                        ("pnl", ending_cash - capital),
+                    ):
+                        self.assertAlmostEqual(trade[field], float(expected), places=8, msg=field)
+                    if first_units is None:
+                        first_units = units
+                    exit_balances.append(ending_cash)
+                    fees.extend((entry_fee, exit_fee))
+                    capital = ending_cash
+
+                first_cash, final_cash = exit_balances
+                expected_equity = [first_units * 120, first_units * 80] + [first_cash] * 3 + [final_cash]
+                self.assertEqual(len(result["equity"]), len(expected_equity))
+                for actual, expected in zip(result["equity"], expected_equity, strict=True):
+                    self.assertAlmostEqual(actual, float(expected), places=8)
+                summary = result["summary"]
+                self.assertEqual(summary["completed_trades"], 1)
+                self.assertEqual(summary["terminal_liquidations"], 1)
+                self.assertEqual(summary["final"], round(float(final_cash), 6))
+                self.assertEqual(summary["fees_paid"], round(float(sum(fees)), 6))
+                self.assertEqual(summary["return_pct"], round(float((final_cash / 10_000 - 1) * 100), 4))
+                # The benchmark buys once at 150 and exits once at 120.
+                hold_return = ((Fraction(120, 150) * (1 - fee) ** 2 * (1 - slip) / (1 + slip)) - 1) * 100
+                self.assertEqual(summary["buy_hold_pct"], round(float(hold_return), 4))
+
+    def test_flat_strategy_pays_no_costs_but_buy_hold_benchmark_still_does(self):
+        candles = candles_from_prices([100] * 7, [100] * 4 + [125, 100, 100])
+        for fee, slip, benchmark in ((0, 0, -20.0), (0.10, 0.20, -56.8)):
+            with self.subTest(fee=fee, slippage=slip):
+                result = run_backtest(candles, Config(2, 3), 4, fee=fee, slippage=slip)
+                self.assertEqual(result["trades"], [])
+                self.assertEqual(result["equity"], [10_000] * 3)
+                self.assertEqual(result["summary"]["final"], 10_000)
+                self.assertEqual(result["summary"]["fees_paid"], 0)
+                self.assertEqual(result["summary"]["return_pct"], 0)
+                self.assertEqual(result["summary"]["buy_hold_pct"], benchmark)
 
     def test_current_and_future_closes_cannot_change_entry_at_todays_open(self):
         altered = self.prices[:4] + [1, 1000, 1, 1000]
