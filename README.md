@@ -4,6 +4,23 @@
 
 > 全程模拟交易，不连接真实账户，不发起真实下单。
 
+## 从这里开始：离线复核
+
+仓库当前以离线工程、研究证据维护和归档复核为主。POR-1 已封存，实际部署和真实行情采集未放行；QLIB-1A 因依赖安全门槛暂停，正式研究仍为 `insufficient_evidence`。仓库状态不是本机任务或进程的实时状态。
+
+完整克隆仓库后，在根目录执行以下检查。需要 Git 和 Python 3.10+；不安装依赖、不访问行情网络、不启动观察器或计划任务：
+
+```console
+python tools/verify_por1_archive.py
+python -m unittest discover -s tests -p test_por1_archive.py -v
+```
+
+- [POR-1 复核说明](docs/por1-archive-verification.md)：复原固定历史基线并比对 7 个文件；通过只证明归档可重建。
+- [QLIB-1A 封存与恢复条件](docs/archive/qlib-1a/README.md)：已验证范围与尚未通过的依赖、构建和运行验收。
+- [Windows／Linux CI](https://github.com/Tutdy66I/quant-lab/actions/workflows/tests.yml)：仓库自动化测试，不等于 7/28 天自然运行或部署验收。
+
+以下章节按历史阶段保留。带 `collect`、`run`、`watch`、`--loop` 的命令可能联网或写运行文件，不是上述离线复核步骤；不要据此恢复旧任务。
+
 ## 结构
 
 ```
@@ -71,7 +88,7 @@ python -m unittest discover -s tests -v
 
 单独检查扩展训练窗时可运行 `python -m strategies.walk_forward --window expanding --output-root <独立输出目录>`，避免覆盖默认报告。此模式保持首次训练起点，后续逐窗纳入已经结束的历史区间；选择时仍不读取当窗未来数据。历史快照已被查看，多组窗口比较仅为回顾性诊断，不自动挑选最佳窗口。
 
-各窗空仓开始、期末扣成本结算，按精确权益复投；这份分段研究不能与连续账户收益直接比较。下一步增加来源可核验的更长历史与市场区间，并在新增数据上按预先固定的协议评估。现有原生 Python 纸面观察器继续独立运行，规则保持不变，Hummingbot 继续暂停。
+各窗空仓开始、期末扣成本结算，按精确权益复投；这份分段研究不能与连续账户收益直接比较。下一步增加来源可核验的更长历史与市场区间，并在新增数据上按预先固定的协议评估。当时原生 Python 纸面观察器采用独立运行方案，Hummingbot 暂停；此处保留历史阶段设计，不代表目前仍在运行。
 
 ## 长期历史数据与固定验证
 
@@ -98,7 +115,7 @@ python -m strategies.derivatives_study --output <新研究目录>
 python -m strategies.derivatives_pipeline
 ```
 
-实际可用时间不早于采集时间，回补数据不进入更早的历史决策。当前本地 API 返回地区限制 HTTP 451，失败证据已保存，[初始统计状态](data/derivatives/study_v1_initial/study.md)明确为数据不足、0 个验证样本；尚无预测价值结论。已启用独立 Codex 自动任务，每天香港时间 08:15 采集并研究，运行文件仅写入 `runtime/derivatives/`，相同未变故障不重复通知。该模块不修改现有历史数据、原验证协议或纸面账户。
+实际可用时间不早于采集时间，回补数据不进入更早的历史决策。该阶段本地 API 曾返回地区限制 HTTP 451，失败证据已保存，[初始统计状态](data/derivatives/study_v1_initial/study.md)明确为数据不足、0 个验证样本；尚无预测价值结论。当时曾设置独立 Codex 自动任务，每天香港时间 08:15 采集并研究，运行文件限于 `runtime/derivatives/`；这不是当前任务启用状态。该模块不修改现有历史数据、原验证协议或纸面账户。
 
 ## Quant Lab 2.2：官方归档可行性验证
 
@@ -161,9 +178,9 @@ python -B -m deployment.archive_audit --scheduler-events runtime/events-unique.x
 
 报告输出 JSON 和 Markdown，仅写全新目录；不联网、不改采集协议、策略、纸面账户或 Windows 任务。退出码 0 只表示报告可供复核。
 
-## 纸面运行状态
+## 历史纸面观察器（非当前启动指引）
 
-当前持续运行原生 Python 观察器；Docker / Hummingbot 已按用户要求暂停。查看[最新观察汇总](docs/纸面观察进度.md)及[持续观察计划](docs/持续观察计划.md)。汇总是带时间戳的定时快照，不是实时状态页。
+下列命令用于说明旧版 V2 观察器的运行入口，不是本轮维护的启动指引。原生观察器和 Docker / Hummingbot 的历史记录见[观察汇总](docs/纸面观察进度.md)与[持续观察计划](docs/持续观察计划.md)；带时间戳的快照不证明进程仍运行。
 
 ```console
 python -m strategies.paper_trader
