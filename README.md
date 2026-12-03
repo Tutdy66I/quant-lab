@@ -11,10 +11,12 @@
 完整克隆仓库后，在根目录执行以下检查。需要 Git 和 Python 3.10+；不安装依赖、不访问行情网络、不启动观察器或计划任务：
 
 ```console
-python tools/verify_por1_archive.py
-python -m unittest discover -s tests -p test_por1_archive.py -v
+python tools/check_health.py
 ```
 
+同一入口也用于 Windows／Linux CI：复原 POR-1 归档并运行仓库单元测试，任一步失败均返回非零。CI 另做平台专属配置检查。
+
+- [研发路线图](docs/roadmap.md)：当前工作、可验证的下一步和准入边界。
 - [POR-1 复核说明](docs/por1-archive-verification.md)：复原固定历史基线并比对 7 个文件；通过只证明归档可重建。
 - [QLIB-1A 封存与恢复条件](docs/archive/qlib-1a/README.md)：已验证范围与尚未通过的依赖、构建和运行验收。
 - [Windows／Linux CI](https://github.com/Tutdy66I/quant-lab/actions/workflows/tests.yml)：仓库自动化测试，不等于 7/28 天自然运行或部署验收。
