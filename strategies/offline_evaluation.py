@@ -1,4 +1,4 @@
-"""Record and replay one synthetic evaluation using the existing offline engine."""
+"""Record, replay, and compare synthetic evaluations with the existing offline engine."""
 
 import argparse
 from dataclasses import asdict, fields
@@ -17,6 +17,9 @@ DATA_ID = "synthetic-ma-round-trip-v1"
 COST_MODEL = "next-open-adverse-slippage-and-per-side-fee-v1"
 ENGINE_FILES = ("execution.py", "market_data.py", "research.py")
 RECORD_LIMIT = 128 * 1024
+COMPARISON_SCHEMA = 1
+COMPARISON_LIMIT = 8
+COMPARISON_FIELDS = ("data", "engine", "window", "costs")
 # All prices are authored test values, not historical market data.
 SYNTHETIC_PRICES = (
     (100, 100), (100, 100), (100, 100), (110, 120), (150, 120),
@@ -135,6 +138,40 @@ def verify_evaluation(record):
     return replayed
 
 
+def _check_comparison_count(count):
+    if not 2 <= count <= COMPARISON_LIMIT:
+        raise ValueError(f"Comparison requires 2 to {COMPARISON_LIMIT} records")
+
+
+def compare_evaluations(records):
+    """Replay every input and compare summaries only when the setup is identical."""
+    _check_comparison_count(len(records))
+    context = None
+    rows = []
+    for index, record in enumerate(records, 1):
+        try:
+            replayed = verify_evaluation(record)
+        except (OSError, ValueError, OverflowError, RecursionError) as error:
+            raise ValueError(f"Record {index}: {error}") from error
+        spec = replayed["spec"]
+        if context is None:
+            context = {field: spec[field] for field in COMPARISON_FIELDS}
+        else:
+            for field in COMPARISON_FIELDS:
+                if not _same(context[field], spec[field]):
+                    raise ValueError(f"Record {index}: incompatible {field}")
+        if any(row["config"] == spec["config"] for row in rows):
+            raise ValueError(f"Record {index}: duplicate strategy configuration")
+        rows.append({
+            "config": spec["config"],
+            "spec_sha256": replayed["spec_sha256"],
+            "result_sha256": replayed["result_sha256"],
+            "summary": replayed["result"]["summary"],
+        })
+    rows.sort(key=lambda row: row["spec_sha256"])
+    return {"schema": COMPARISON_SCHEMA, "context": context, "evaluations": rows}
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -172,6 +209,8 @@ def main(argv=None):
     create.add_argument("--slippage", type=float, default=SLIPPAGE)
     verify = commands.add_parser("verify", help="Verify an existing record without writing")
     verify.add_argument("record", type=Path)
+    compare = commands.add_parser("compare", help="Replay and compare 2 to 8 compatible records")
+    compare.add_argument("records", type=Path, nargs="+")
     args = parser.parse_args(argv)
     try:
         if args.command == "record":
@@ -183,9 +222,19 @@ def main(argv=None):
             with args.output.open("x", encoding="utf-8", newline="\n") as handle:
                 handle.write(rendered)
             print(f"Recorded: {args.output}")
-        else:
+        elif args.command == "verify":
             report = verify_evaluation(_read_record(args.record))
             print(f"Verified: {report['result_sha256']}")
+        else:
+            _check_comparison_count(len(args.records))
+            records = []
+            for index, path in enumerate(args.records, 1):
+                try:
+                    records.append(_read_record(path))
+                except (OSError, ValueError, OverflowError, RecursionError) as error:
+                    raise ValueError(f"Record {index}: {error}") from error
+            report = compare_evaluations(records)
+            print(json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False))
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         print(f"Offline evaluation: {error}", file=sys.stderr)
         return 1
