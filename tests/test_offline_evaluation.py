@@ -97,6 +97,81 @@ class OfflineEvaluationTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
                     self.assertEqual(path.read_bytes(), payload)
 
+    def test_comparison_is_order_independent_and_keeps_provenance(self):
+        records = [evaluation.record_evaluation(config) for config in (
+            Config(2, 3), Config(1, 2), Config(2, 3, close_loss=0.01),
+        )]
+        self.assertEqual(len({r["result_sha256"] for r in records}), 2)
+        result = evaluation.compare_evaluations(records)
+        self.assertEqual(result, evaluation.compare_evaluations(list(reversed(records))))
+        self.assertEqual(result["context"], {
+            key: records[0]["spec"][key] for key in ("data", "engine", "window", "costs")
+        })
+        self.assertNotIn("config", result["context"])
+        by_spec = {row["spec_sha256"]: row for row in result["evaluations"]}
+        self.assertEqual(len(by_spec), 3)
+        for record in records:
+            row = by_spec[record["spec_sha256"]]
+            self.assertEqual(row["config"], record["spec"]["config"])
+            self.assertEqual(row["result_sha256"], record["result_sha256"])
+            self.assertEqual(row["summary"], record["result"]["summary"])
+
+    def test_comparison_demands_distinct_configs_and_identical_conditions(self):
+        base = evaluation.record_evaluation()
+        for group, changes in (
+            ("window", {"end": 9}), ("costs", {"fee": 0}), ("costs", {"slippage": 0}),
+        ):
+            with self.subTest(group=group, changes=changes):
+                other = evaluation.record_evaluation(Config(1, 2), **changes)
+                self.assertEqual(other, evaluation.verify_evaluation(other))
+                with self.assertRaisesRegex(ValueError, f"Record 2: incompatible {group}"):
+                    evaluation.compare_evaluations([base, other])
+        with self.assertRaisesRegex(ValueError, "duplicate strategy configuration"):
+            evaluation.compare_evaluations([base, copy.deepcopy(base)])
+        for records in ([], [base], [base] * 9):
+            with self.subTest(count=len(records)):
+                with self.assertRaisesRegex(ValueError, "requires 2 to 8"):
+                    evaluation.compare_evaluations(records)
+
+    def test_comparison_rejects_data_engine_model_and_result_changes(self):
+        base = evaluation.record_evaluation()
+        for key, part, changed, message in (
+            ("data", "sha256", "0" * 64, "Synthetic data identity or fingerprint mismatch"),
+            ("engine", "research.py", "0" * 64, "Engine source fingerprints mismatch"),
+            ("costs", "model", "unknown", "Unsupported cost model"),
+        ):
+            with self.subTest(part=part, group=key):
+                other = evaluation.record_evaluation(Config(1, 2))
+                other["spec"][key][part] = changed
+                other["spec_sha256"] = evaluation._digest(other["spec"])
+                with self.assertRaisesRegex(ValueError, f"Record 2: {message}"):
+                    evaluation.compare_evaluations([base, other])
+        other = evaluation.record_evaluation(Config(1, 2))
+        other["result"]["summary"]["fees_paid"] += 1
+        other["result_sha256"] = evaluation._digest(other["result"])
+        with self.assertRaisesRegex(ValueError, "Record 2: Replayed summary"):
+            evaluation.compare_evaluations([base, other])
+
+    def test_compare_cli_is_read_only_and_emits_no_partial_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = [Path(directory) / name for name in ("a.json", "b space.json")]
+            for path, config in ((first, Config(2, 3)), (second, Config(1, 2))):
+                path.write_text(json.dumps(evaluation.record_evaluation(config)), encoding="utf-8")
+            before = {path: path.read_bytes() for path in (first, second)}
+            forward = self.cli(directory, "compare", str(first), str(second))
+            reverse = self.cli(directory, "compare", str(second), str(first))
+            self.assertEqual(forward.returncode, 0, forward.stderr)
+            self.assertEqual(reverse.returncode, 0, reverse.stderr)
+            self.assertEqual(forward.stdout, reverse.stdout)
+            self.assertEqual(len(json.loads(forward.stdout)["evaluations"]), 2)
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            second.write_text('{"schema":1,"schema":2}', encoding="utf-8")
+            failed = self.cli(directory, "compare", str(first), str(second))
+            self.assertEqual(failed.returncode, 1)
+            self.assertFalse(failed.stdout)
+            self.assertIn("Record 2: Duplicate JSON field", failed.stderr)
+            self.assertEqual(first.read_bytes(), before[first])
+
     def cli(self, directory, *args):
         return subprocess.run(
             [sys.executable, "-B", "-m", "strategies.offline_evaluation", *args],
