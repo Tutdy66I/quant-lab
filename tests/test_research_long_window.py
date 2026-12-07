@@ -1,6 +1,7 @@
 """Long-window engineering checks with authored prices, not market data."""
 
 from dataclasses import replace
+from decimal import Decimal
 import unittest
 
 from strategies.market_data import Candle
@@ -64,3 +65,76 @@ class LongWindowResearchTests(unittest.TestCase):
                 replay = run_backtest(candles, config, START, END, FEE, SLIPPAGE)
                 self.assertEqual(len(replay["equity"]), END - START)
                 self.assertEqual(replay, recorded[config])
+
+    def assert_independent_cost_ledger(self, end, fee, slippage, expected_final, expected_fees):
+        candles = synthetic_candles()
+        actual = run_backtest(candles, Config(20, 60), START, end, float(fee), float(slippage))
+        # The 20/60 moving-average crossover fill indices are calculated from the
+        # authored triangular close series, not taken from the engine's trades.
+        # Natural fills use the next open; index 299 has open 122 but close 121.
+        forced = end == END
+        exits = ((146, 113), (226, 113), (299, 121) if forced else (306, 113))
+        capital = Decimal(10000)
+        fees = Decimal(0)
+        expected_equity = [capital] * (end - START)
+
+        def close_to(actual_value, expected_value):
+            self.assertAlmostEqual(actual_value, float(expected_value), places=8)
+
+        self.assertEqual(len(actual["trades"]), 3)
+        for j, (entry, (exit_index, raw_exit)) in enumerate(zip((106, 186, 266), exits)):
+            trade = actual["trades"][j]
+            entry_price = Decimal(125) * (1 + slippage)
+            exit_price = Decimal(raw_exit) * (1 - slippage)
+            buy_fee = capital * fee
+            quantity = (capital - buy_fee) / entry_price
+            gross_exit = quantity * exit_price
+            sell_fee = gross_exit * fee
+            proceeds = gross_exit - sell_fee
+            self.assertEqual(trade["signal_date"], candles[entry - 1].date)
+            self.assertEqual(trade["entry_date"], candles[entry].date)
+            self.assertEqual(trade["exit_date"], candles[exit_index].date)
+            self.assertIs(trade["forced"], forced and j == 2)
+            self.assertEqual(trade["reason"], "period_end" if forced and j == 2 else "cross_down")
+            for key, value in (
+                ("capital", capital), ("quantity", quantity), ("entry_price", entry_price),
+                ("exit_price", exit_price), ("buy_fee", buy_fee), ("sell_fee", sell_fee),
+                ("pnl", proceeds - capital),
+            ):
+                with self.subTest(trade=j + 1, field=key):
+                    close_to(trade[key], value)
+            for idx in range(entry, exit_index):
+                expected_equity[idx - START] = quantity * Decimal(candles[idx].close)
+            next_entry = (186, 266, end)[j]
+            for idx in range(exit_index, next_entry):
+                expected_equity[idx - START] = proceeds
+            fees += buy_fee + sell_fee
+            capital = proceeds
+
+        summary = actual["summary"]
+        self.assertEqual(summary["completed_trades"], 2 if forced else 3)
+        self.assertEqual(summary["terminal_liquidations"], int(forced))
+        self.assertEqual(summary["final"], expected_final)
+        self.assertEqual(summary["fees_paid"], expected_fees)
+        self.assertEqual(summary["fees_paid"], float(round(fees, 6)))
+        self.assertEqual(summary["final"], float(round(capital, 6)))
+        self.assertEqual(len(actual["equity"]), end - START)
+        for idx, (value, expected) in enumerate(zip(actual["equity"], expected_equity)):
+            with self.subTest(candle=START + idx):
+                close_to(value, expected)
+        close_to(sum(trade["pnl"] for trade in actual["trades"]), capital - Decimal(10000))
+
+    def test_long_window_cost_matrix_and_terminal_cash_reconcile(self):
+        for fee, slippage, final, fees in (
+            ("0", "0", 7910.650880, 0),
+            ("0.001", "0", 7863.305476, 52.211254),
+            ("0", "0.0005", 7886.954488, 0),
+            ("0.001", "0.0005", 7839.750908, 52.137090),
+            ("0.002", "0.001", 7769.439661, 103.880405),
+        ):
+            with self.subTest(fee=fee, slippage=slippage):
+                self.assert_independent_cost_ledger(END, Decimal(fee), Decimal(slippage), final, fees)
+
+    def test_extended_window_exits_at_open_without_a_second_terminal_charge(self):
+        self.assert_independent_cost_ledger(307, Decimal("0.001"), Decimal("0.0005"),
+                                            7321.420269, 51.618241)
