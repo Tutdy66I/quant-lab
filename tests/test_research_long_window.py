@@ -155,6 +155,29 @@ class LongWindowResearchTests(unittest.TestCase):
         self.assert_independent_cost_ledger(307, Decimal("0.001"), Decimal("0.0005"),
                                             7321.420269, 51.618241, 34.5320)
 
+    def test_later_high_cannot_increase_earlier_drawdown(self):
+        # The crossover at index 3 buys 100 units at index 4's open of 100.
+        # At index 5, equity has fallen 2000 from its then-peak of 12000.
+        # The two later highs have no subsequent decline: the global peak
+        # cannot be paired with the earlier trough (which gives 37.5% or 50%).
+        for later_high in (160, 200):
+            with self.subTest(later_high=later_high):
+                closes = [100, 100, 100, 102, 120, 100, later_high, later_high]
+                candles = [
+                    Candle(1704067200 + index * 86400, opening,
+                           max(opening, close), min(opening, close), close)
+                    for index, close in enumerate(closes)
+                    for opening in (100 if index == 4 else close,)
+                ]
+                result = run_backtest(candles, Config(2, 3), 4, 8, 0, 0)
+
+                self.assertEqual(result["equity"], [12000, 10000, 100 * later_high, 100 * later_high])
+                self.assertEqual(result["summary"]["max_dd_pct"], 16.6667)
+                self.assertEqual(result["summary"]["terminal_liquidations"], 1)
+                self.assertEqual(len(result["trades"]), 1)
+                self.assertEqual(result["trades"][0]["entry_date"], candles[4].date)
+                self.assertEqual(result["trades"][0]["exit_date"], candles[7].date)
+
     def test_long_window_blocked_entries_keep_cash_but_not_benchmark_flat(self):
         candles = synthetic_candles()
         config = Config(20, 60, max_daily_vol=0.00001)
