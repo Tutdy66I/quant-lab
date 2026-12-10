@@ -101,6 +101,39 @@ class WalkForwardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 risk_summary(values)
 
+    def test_recovery_at_prior_peak_breaks_cross_fold_underwater_streak(self):
+        equity = stitch([[12000, 10000], [9000, 12000, 11000, 13000]])
+        self.assertEqual(equity, [12000, 10000, 9000, 12000, 11000, 13000])
+        result = risk_summary(equity)
+        self.assertEqual(result['max_dd_pct'], 25)  # 9000 / 12000, across folds.
+        self.assertEqual(result['max_underwater_days'], 2)  # 0, 1, 2, 0, 1, 0.
+
+    def test_walk_forward_benchmark_carries_peak_into_partial_fold(self):
+        # Two flat-start folds open at 100. Their marked closes are
+        # [120, 110, 100] and [90, 130]; the final bar of each incurs sell costs.
+        closes = [100] * 7 + [120, 110, 100, 90, 130]
+        candles = [Candle(1704067200 + i * 86400, 100, max(100, p), min(100, p), p)
+                   for i, p in enumerate(closes)]
+        config = Config(2, 3)
+        result = walk_forward(candles, [config], 3, 3, baseline_config=config,
+                              first_test_index=7)
+        self.assertEqual([f['test_indices'] for f in result['folds']], [[7, 10], [10, 12]])
+        self.assertTrue(result['folds'][-1]['partial_test'])
+
+        # Independent arithmetic from the default fee/slippage contract.
+        entry = (1 - 0.001) / (1 + 0.0005)
+        exit_ = (1 - 0.0005) * (1 - 0.001)
+        peak = 12000 * entry
+        next_capital = 10000 * entry * exit_
+        trough = next_capital * 0.9 * entry
+        terminal = next_capital * 1.3 * entry * exit_
+        self.assertGreater(terminal, peak)
+        benchmark = result['aggregate']['buy_hold']
+        self.assertEqual(benchmark['days'], 5)
+        self.assertAlmostEqual(benchmark['final'], terminal, places=6)
+        self.assertAlmostEqual(benchmark['max_dd_pct'], (1 - trough / peak) * 100, places=4)
+        self.assertEqual(benchmark['max_underwater_days'], 3)
+
     def test_ties_are_deterministic_and_duplicate_names_rejected(self):
         candles = [Candle(1704067200 + i * 86400, 100, 100, 100, 100) for i in range(30)]
         a = walk_forward(candles, [Config(2, 4), Config(2, 3)], 10, 6, baseline_config=Config(2, 3))
