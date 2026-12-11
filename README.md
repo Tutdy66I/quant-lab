@@ -25,6 +25,15 @@ python -m strategies.offline_evaluation verify evaluation.json
 
 `record` 只创建新文件，可用 `--fee`、`--slippage`、`--fast`、`--slow` 等参数另存新场景。它记录合成数据 SHA-256、引擎源码指纹、策略配置、左闭右开窗口、成本模型与费率，以及收益摘要、逐笔交易、逐日权益和结果指纹。`verify` 不写文件；它使用同版本的本地合成输入重跑，并验证完整结果。保留生成记录时的 Git 提交，便于源码变化后复核；指纹用于复现对照，不是签名，也不是历史研究、真实盈利或生产准入证据。
 
+在相同数据、引擎、窗口与交易成本下对照不同策略配置：
+
+```console
+python -m strategies.offline_evaluation record --close-loss 0.01 --output alternate.json
+python -m strategies.offline_evaluation compare evaluation.json alternate.json
+```
+
+`compare` 可接收 2 至 8 份记录，逐份重跑核对。只接受不同策略配置、其余条件完全一致的输入；拒绝不兼容条件或改写过的结果，不修改输入。输出为顺序稳定的 JSON，含共同条件、各配置、摘要及规格和结果指纹。用于比较同一合成场景，不作真实市场表现或参数优劣的证据。
+
 - [研发路线图](docs/roadmap.md)：当前工作、可验证的下一步和准入边界。
 - [POR-1 复核说明](docs/por1-archive-verification.md)：复原固定历史基线并比对 7 个文件；通过只证明归档可重建。
 - [QLIB-1A 封存与恢复条件](docs/archive/qlib-1a/README.md)：已验证范围与尚未通过的依赖、构建和运行验收。
