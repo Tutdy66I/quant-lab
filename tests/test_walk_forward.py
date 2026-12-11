@@ -101,6 +101,16 @@ class WalkForwardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 risk_summary(values)
 
+    def test_empirical_tail_rounds_up_at_twenty_one_days_and_counts_initial_loss(self):
+        # Initial 1000 -> 900 -> 855 yields -10%, -5%, then flat days.
+        # The worst ceil(5% * N) observations are one at N=20, two at N=21.
+        for days, expected_tail in ((20, -10.0), (21, -7.5)):
+            with self.subTest(days=days):
+                result = risk_summary([900] + [855] * (days - 1), initial=1000)
+                self.assertEqual(result['days'], days)
+                self.assertEqual(result['worst_daily_return_pct'], -10.0)
+                self.assertEqual(result['worst_5pct_mean_daily_return_pct'], expected_tail)
+
     def test_recovery_at_prior_peak_breaks_cross_fold_underwater_streak(self):
         equity = stitch([[12000, 10000], [9000, 12000, 11000, 13000]])
         self.assertEqual(equity, [12000, 10000, 9000, 12000, 11000, 13000])
