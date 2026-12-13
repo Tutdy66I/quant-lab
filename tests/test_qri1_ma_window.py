@@ -65,3 +65,77 @@ class MovingAverageWindowTests(unittest.TestCase):
                 self.assertEqual(result["summary"]["final"], final)
                 self.assertEqual(result["summary"]["terminal_liquidations"], 1)
                 self.assertEqual(result["summary"]["fees_paid"], buy_fee + sell_fee)
+
+    def test_equal_means_then_cross_down_sells_only_at_next_eligible_open(self):
+        # With MA(2,3), index 3 crosses up (110 > 320/3), index 5
+        # is equal (120), then index 6 crosses down (105 < 110).
+        # The index-7 sell open is 80, not the signal close 90 or
+        # the fill-day close 200. The index-8 candle is out of window.
+        closes = [100, 100, 100, 120, 120, 120, 90, 200, 500]
+        opens = [100, 100, 100, 100, 100, 110, 95, 80, 500]
+        cases = (
+            # fee, slip, shares, buy fee, sell fee, marked equity, exit cash, hold %
+            (0, 0, 100, 0, 0, (12000, 12000, 9000), 8000, 100),
+            (0.1, 0.2, 75, 1000, 480, (9000, 9000, 6750), 4320, 8),
+        )
+        for fee, slip, shares, buy_fee, sell_fee, marks, cash, hold_pct in cases:
+            for scale in (1, 4):
+                with self.subTest(fee=fee, slippage=slip, price_scale=scale):
+                    candles = candles_from_prices(
+                        [p * scale for p in closes], [p * scale for p in opens]
+                    )
+                    result = run_backtest(candles, Config(2, 3), 4, 8, fee, slip)
+                    self.assertEqual(
+                        result, run_backtest(candles[:8], Config(2, 3), 4, 8, fee, slip)
+                    )
+                    trade, = result["trades"]
+                    self.assertEqual(
+                        (trade["signal_date"], trade["entry_date"], trade["exit_date"]),
+                        ("2024-01-04", "2024-01-05", "2024-01-08"),
+                    )
+                    self.assertEqual(trade["reason"], "cross_down")
+                    self.assertIs(trade["forced"], False)
+                    self.assertAlmostEqual(trade["quantity"], shares / scale)
+                    self.assertAlmostEqual(trade["exit_price"], scale * (80 if not fee else 64))
+                    self.assertAlmostEqual(trade["buy_fee"], buy_fee)
+                    self.assertAlmostEqual(trade["sell_fee"], sell_fee)
+                    self.assertAlmostEqual(trade["pnl"], cash - 10000)
+                    self.assertEqual(len(result["equity"]), 4)
+                    for actual, expected in zip(result["equity"], (*marks, cash), strict=True):
+                        self.assertAlmostEqual(actual, expected)
+                    summary = result["summary"]
+                    self.assertEqual((summary["start"], summary["end"], summary["days"]),
+                                     ("2024-01-05", "2024-01-08", 4))
+                    self.assertEqual(summary["completed_trades"], 1)
+                    self.assertEqual(summary["terminal_liquidations"], 0)
+                    self.assertEqual(summary["fees_paid"], buy_fee + sell_fee)
+                    self.assertEqual(summary["final"], cash)
+                    self.assertEqual(summary["buy_hold_pct"], hold_pct)
+
+    def test_end_excludes_sell_open_and_uses_last_eligible_close(self):
+        closes = [100, 100, 100, 120, 120, 120, 90, 200]
+        opens = [100, 100, 100, 100, 100, 110, 95, 80]
+        # Cut the same window one day earlier: the sell signal can only
+        # execute at the excluded open. Settlement instead uses 90.
+        for fee, slip, exit_price, sell_fee, cash in (
+            (0, 0, 90, 0, 9000),
+            (0.1, 0.2, 72, 540, 4860),
+        ):
+            with self.subTest(fee=fee, slippage=slip):
+                candles = candles_from_prices(closes, opens)
+                result = run_backtest(candles, Config(2, 3), 4, 7, fee, slip)
+                self.assertEqual(
+                    result, run_backtest(candles[:7], Config(2, 3), 4, 7, fee, slip)
+                )
+                trade, = result["trades"]
+                self.assertEqual((trade["exit_date"], trade["reason"]),
+                                 ("2024-01-07", "period_end"))
+                self.assertIs(trade["forced"], True)
+                self.assertAlmostEqual(trade["exit_price"], exit_price)
+                self.assertAlmostEqual(trade["sell_fee"], sell_fee)
+                self.assertAlmostEqual(result["equity"][-1], cash)
+                summary = result["summary"]
+                self.assertEqual(summary["days"], 3)
+                self.assertEqual(summary["completed_trades"], 0)
+                self.assertEqual(summary["terminal_liquidations"], 1)
+                self.assertEqual(summary["final"], cash)
